@@ -1,0 +1,72 @@
+{
+  "commands": {
+    "plan": {
+      "tier": "plan",
+      "description": "切换至规划/审查档位"
+    },
+    "deep": {
+      "tier": "deep",
+      "description": "切换至深度推理档位"
+    },
+    "exec": {
+      "tier": "fast",
+      "description": "切换至快速执行档位"
+    }
+  },
+  "layout": {
+    "maxStackPanes": 3,
+    "taskFileThreshold": 500,
+    "autoCloseOnDone": true
+  },
+  "tiers": {
+    "deep": {
+      "provider": "anthropic",
+      "model": "claude-opus-4-6",
+      "thinking": "high"
+    },
+    "plan": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "thinking": "medium"
+    },
+    "fast": {
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "thinking": "medium"
+    },
+    "lite": {
+      "provider": "google",
+      "model": "gemini-2.5-flash-lite",
+      "thinking": "low"
+    }
+  },
+  "roles": {
+    "implementer": {
+      "description": "可写实现角色（按确定性施工单修改代码与配置）",
+      "tier": "fast",
+      "terminal": "impl",
+      "placement": "split",
+      "writable": true,
+      "singleton": true
+    },
+    "scout": {
+      "description": "只读侦察角色（检索文档、代码与调用链）",
+      "tier": "lite",
+      "terminal": "scout",
+      "placement": "split",
+      "writable": false,
+      "singleton": false,
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "reviewer": {
+      "description": "独立只读审查角色（基于 diff 与契约进行代码审查）",
+      "tier": "plan",
+      "thinking": "high",
+      "terminal": "review",
+      "placement": "split",
+      "writable": false,
+      "singleton": true,
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    }
+  }
+}

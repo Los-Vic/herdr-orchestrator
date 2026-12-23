@@ -1,0 +1,36 @@
+{
+  "name": "herdr-orchestrator",
+  "version": "0.1.0",
+  "description": "Herdr sub-agent orchestrator extension for Pi with split-pane layout, role guards, and model tier switching.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "herdr",
+    "orchestrator",
+    "subagent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Los-Vic/herdr-orchestrator.git"
+  },
+  "files": [
+    "src",
+    "harness.example.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
