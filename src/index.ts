@@ -18,7 +18,9 @@ import {
   getTabPaneContext,
   getTerminal,
   listChildTerminals,
+  readTerminalOutput,
   reapFinishedWorkers,
+  type TerminalDetail,
 } from "./herdr-cli.ts";
 
 const TERMINAL_NAME_RE = /^[a-z0-9_-]{1,32}$/;
@@ -27,6 +29,7 @@ async function refreshFooterStatus(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   currentRole: string | null,
+  preloadedChildren?: TerminalDetail[],
 ): Promise<void> {
   if (!ctx.hasUI) return;
 
@@ -41,7 +44,7 @@ async function refreshFooterStatus(
     return;
   }
 
-  const children = await listChildTerminals(pi, parentAddress, false);
+  const children = preloadedChildren ?? (await listChildTerminals(pi, parentAddress, false));
   const liveChildren = children.filter((c) => c.state === "live");
   if (liveChildren.length === 0) {
     ctx.ui.setStatus("herdr", undefined);
@@ -54,20 +57,36 @@ async function refreshFooterStatus(
   ctx.ui.setStatus("herdr", `hc[${summary}]`);
 }
 
-function buildDispatchPayload(
+export function buildDispatchPayload(
   cwd: string,
   config: HarnessConfig,
   termName: string,
   roleId: string,
   parentAddress: string,
   rawTask: string,
+  maxTurnsHint?: number,
 ): { messageToSend: string; taskFile: string | null } {
-  const reportHint = `完成或受阻时请使用 \`hc send ${parentAddress} "<精炼摘要>"\` 向父终端回报。`;
+  const parts = [rawTask.trim()];
+  if (
+    typeof maxTurnsHint === "number" &&
+    Number.isFinite(maxTurnsHint) &&
+    Math.floor(maxTurnsHint) >= 1 &&
+    !rawTask.includes("轮工具调用内收口")
+  ) {
+    const hint = Math.floor(maxTurnsHint);
+    parts.push(`预算约束：请聚焦核心目标，尽量在 ${hint} 轮工具调用内收口并回报，避免无关全量扫描。`);
+  }
   const hasSendHint = /\bhc\s+send\b/.test(rawTask);
-  const fullTask = hasSendHint ? rawTask.trim() : `${rawTask.trim()}\n\n${reportHint}`;
+  if (!hasSendHint) {
+    parts.push(`完成或受阻时请使用 \`hc send ${parentAddress} "<精炼摘要>"\` 向父终端回报。`);
+  }
+  const fullTask = parts.join("\n\n");
 
   const lineCount = fullTask.split(/\r?\n/).length;
-  if (fullTask.length <= config.layout.taskFileThreshold && lineCount <= 10) {
+  if (
+    fullTask.length <= config.layout.taskFileThreshold &&
+    lineCount <= config.layout.taskFileLineThreshold
+  ) {
     return { messageToSend: fullTask, taskFile: null };
   }
 
@@ -163,8 +182,23 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
   const currentRole = detectCurrentRole();
   registerOrchestratorGuards(pi, currentRole);
 
+  let hasKnownChildren = false;
+  let reapedInCurrentTurn = false;
+
   pi.on("session_start", async (_event, ctx) => {
-    await refreshFooterStatus(pi, ctx, currentRole);
+    if (currentRole) {
+      await refreshFooterStatus(pi, ctx, currentRole);
+      return;
+    }
+    const parentAddress = process.env.HC_TERMINAL_ID;
+    if (!parentAddress) {
+      hasKnownChildren = false;
+      await refreshFooterStatus(pi, ctx, null, []);
+      return;
+    }
+    const children = await listChildTerminals(pi, parentAddress, true);
+    hasKnownChildren = children.length > 0;
+    await refreshFooterStatus(pi, ctx, null, children);
   });
 
   // Register dynamic tier switch commands (/plan, /deep, /exec, etc.)
@@ -178,7 +212,14 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         deep: { tier: "deep", description: "切换至深度推理档位" },
         exec: { tier: "fast", description: "切换至快速执行档位" },
       },
-      layout: { maxStackPanes: 3, taskFileThreshold: 500, autoCloseOnDone: true, notifyParent: false },
+      layout: {
+        maxStackPanes: 3,
+        taskFileThreshold: 2500,
+        taskFileLineThreshold: 40,
+        defaultWaitTimeout: 600,
+        autoCloseOnDone: true,
+        notifyParent: false,
+      },
       tiers: {},
       roles: {},
     };
@@ -201,9 +242,12 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     return;
   }
 
-  const autoReapIfNeeded = async (ctx: ExtensionContext): Promise<void> => {
+  const autoReapIfNeeded = async (ctx: ExtensionContext): Promise<TerminalDetail[] | null> => {
     const parentAddress = process.env.HC_TERMINAL_ID;
-    if (!parentAddress) return;
+    if (!parentAddress) {
+      hasKnownChildren = false;
+      return null;
+    }
     let autoCloseOnDone = true;
     try {
       autoCloseOnDone = loadHarnessConfig(ctx.cwd).layout.autoCloseOnDone;
@@ -211,19 +255,32 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
       autoCloseOnDone = true;
     }
     await reapFinishedWorkers(pi, parentAddress, autoCloseOnDone);
+    const remaining = await listChildTerminals(pi, parentAddress, true);
+    hasKnownChildren = remaining.length > 0;
+    return remaining;
   };
+
+  pi.on("turn_start", () => {
+    reapedInCurrentTurn = false;
+  });
 
   pi.on("tool_result", async (event, ctx) => {
     if (event.toolName !== "bash") return;
     const cmd = typeof event.input?.command === "string" ? event.input.command : "";
     if (!/\bhc\s+wait\b/.test(cmd)) return;
-    await autoReapIfNeeded(ctx);
-    await refreshFooterStatus(pi, ctx, null);
+    const remaining = await autoReapIfNeeded(ctx);
+    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+    reapedInCurrentTurn = true;
   });
 
   pi.on("turn_end", async (_event, ctx) => {
-    await autoReapIfNeeded(ctx);
-    await refreshFooterStatus(pi, ctx, null);
+    if (reapedInCurrentTurn) {
+      reapedInCurrentTurn = false;
+      return;
+    }
+    if (!hasKnownChildren) return;
+    const remaining = await autoReapIfNeeded(ctx);
+    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
   });
 
   pi.registerTool({
@@ -234,7 +291,9 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     promptSnippet: "Dispatch or reuse a configured sub-agent role in a Herdr split pane",
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to configured sub-agent roles instead of manually constructing hc run or herdr-app split commands.",
-      "After herdr_dispatch dispatches a task, wait for completion with `hc wait <terminal>` or `hc wait --children any` in bash.",
+      "For single-worker dispatch, prefer wait: true to wait synchronously and eliminate extra parent glue turns.",
+      "For parallel multi-worker dispatch, pass wait: false on each call, then wait in a dedicated bash turn with `hc wait --children all --timeout 600` (or `--children any`); never mix `hc wait` with other tool calls in the same batch.",
+      "After dispatching, do not duplicate the investigation or review the sub-agent is performing, and do not poll with `hc read` mid-flight.",
     ],
     parameters: Type.Object({
       role: Type.String({
@@ -256,6 +315,18 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
       focus: Type.Optional(
         Type.Boolean({
           description: "Move keyboard focus to the sub-agent pane after dispatch (default: false)",
+        }),
+      ),
+      wait: Type.Optional(
+        Type.Boolean({
+          description:
+            "Wait synchronously for the sub-agent to report or finish before returning (default: false; use true for single-worker dispatch, false for parallel multi-worker dispatch)",
+        }),
+      ),
+      waitTimeout: Type.Optional(
+        Type.Number({
+          description:
+            "Wait timeout in seconds when wait=true (defaults to role.waitTimeout or layout.defaultWaitTimeout)",
         }),
       ),
     }),
@@ -307,6 +378,146 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         details: { phase: "prepare", role: params.role, terminal: termName },
       });
 
+      const finalizeDispatch = async (
+        childAddress: string,
+        reused: boolean,
+        layout: string,
+        taskFile: string | null,
+      ) => {
+        hasKnownChildren = true;
+
+        if (params.wait !== true) {
+          await refreshFooterStatus(pi, ctx, null);
+          const details = {
+            status: "dispatched",
+            reused,
+            role: params.role,
+            terminal: termName,
+            address: childAddress,
+            tier: roleSpec.tier,
+            model: `${tier.provider}/${tier.model}:${thinking}`,
+            layout,
+            taskFile,
+            nextStep: `hc wait ${termName}`,
+          };
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+            details,
+          };
+        }
+
+        const rawWaitTimeout =
+          typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
+            ? params.waitTimeout
+            : (roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout);
+        const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
+        onUpdate?.({
+          content: [{ type: "text", text: `Waiting for ${termName} (${childAddress}) up to ${waitSec}s...` }],
+          details: {
+            phase: "wait-done",
+            role: params.role,
+            terminal: termName,
+            address: childAddress,
+            waitTimeout: waitSec,
+          },
+        });
+
+        let waitResult: Record<string, unknown>;
+        let reason: string;
+        if (signal?.aborted) {
+          reason = "aborted";
+          waitResult = {
+            reason: "aborted",
+            note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
+          };
+        } else {
+          try {
+            const waitRes = await pi.exec(
+              "hc",
+              ["wait", childAddress, "--timeout", String(waitSec), "--json"],
+              {
+                cwd: ctx.cwd,
+                timeout: (waitSec + 15) * 1000,
+                signal,
+              },
+            );
+            const rawOut = (waitRes.stdout ?? "").trim();
+            if (rawOut) {
+              try {
+                const parsed = JSON.parse(rawOut);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                  waitResult = parsed as Record<string, unknown>;
+                } else {
+                  waitResult = { raw: rawOut, code: waitRes.code };
+                }
+              } catch {
+                waitResult = { raw: rawOut, code: waitRes.code };
+              }
+            } else {
+              waitResult = {
+                reason: waitRes.code === 0 ? "done" : "error",
+                code: waitRes.code,
+                stderr: (waitRes.stderr ?? "").trim() || undefined,
+              };
+            }
+
+            if (typeof waitResult.reason === "string" && waitResult.reason) {
+              reason = waitResult.reason;
+            } else if (signal?.aborted) {
+              reason = "aborted";
+              waitResult = {
+                ...waitResult,
+                reason: "aborted",
+                note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
+              };
+            } else if (waitRes.code === 0) {
+              reason = "done";
+            } else {
+              reason = /timeout/i.test(rawOut) ? "timeout" : "error";
+            }
+          } catch {
+            reason = "aborted";
+            waitResult = {
+              reason: "aborted",
+              note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
+            };
+          }
+        }
+
+        let tailOutput: string | undefined;
+        if (reason !== "message" && reason !== "timeout" && reason !== "aborted") {
+          tailOutput = (await readTerminalOutput(pi, childAddress, 120)) ?? undefined;
+        }
+
+        let remaining: TerminalDetail[] | null = null;
+        if (reason !== "timeout" && reason !== "aborted") {
+          remaining = await autoReapIfNeeded(ctx);
+          reapedInCurrentTurn = true;
+        }
+
+        await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+        const status: "completed" | "timeout" | "aborted" =
+          reason === "timeout" ? "timeout" : reason === "aborted" ? "aborted" : "completed";
+        const details: Record<string, unknown> = {
+          status,
+          reused,
+          role: params.role,
+          terminal: termName,
+          address: childAddress,
+          tier: roleSpec.tier,
+          model: `${tier.provider}/${tier.model}:${thinking}`,
+          layout,
+          taskFile,
+          waitResult,
+          reportDeliveredViaHcSend: reason === "message",
+          ...(tailOutput !== undefined ? { tailOutput } : {}),
+        };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+          details,
+        };
+      };
+
       const existing = await getTerminal(pi, termName, 2000);
       if (existing && existing.state === "live") {
         if (existing.agentStatus === "working") {
@@ -331,6 +542,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
             params.role,
             parentAddress,
             params.task,
+            roleSpec.maxTurnsHint,
           );
           const sendRes = await pi.exec("hc", ["send", existing.address, messageToSend], {
             cwd: ctx.cwd,
@@ -343,23 +555,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
             );
           }
 
-          await refreshFooterStatus(pi, ctx, null);
-          const details = {
-            status: "dispatched",
-            reused: true,
-            role: params.role,
-            terminal: termName,
-            address: existing.address,
-            tier: roleSpec.tier,
-            model: `${tier.provider}/${tier.model}:${thinking}`,
-            layout,
-            taskFile,
-            nextStep: `hc wait ${termName}`,
-          };
-          return {
-            content: [{ type: "text", text: JSON.stringify(details, null, 2) }],
-            details,
-          };
+          return await finalizeDispatch(existing.address, true, layout, taskFile);
         }
 
         const tabCtx = await getTabPaneContext(pi, parentAddress);
@@ -465,6 +661,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         params.role,
         parentAddress,
         params.task,
+        roleSpec.maxTurnsHint,
       );
 
       const sendRes = await pi.exec("hc", ["send", childAddress, messageToSend], {
@@ -478,23 +675,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         );
       }
 
-      await refreshFooterStatus(pi, ctx, null);
-      const details = {
-        status: "dispatched",
-        reused: false,
-        role: params.role,
-        terminal: termName,
-        address: childAddress,
-        tier: roleSpec.tier,
-        model: `${tier.provider}/${tier.model}:${thinking}`,
-        layout,
-        taskFile,
-        nextStep: `hc wait ${termName}`,
-      };
-      return {
-        content: [{ type: "text", text: JSON.stringify(details, null, 2) }],
-        details,
-      };
+      return await finalizeDispatch(childAddress, false, layout, taskFile);
     },
   });
 

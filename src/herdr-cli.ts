@@ -83,12 +83,30 @@ export async function getTerminal(
   }
 }
 
+export async function readTerminalOutput(
+  pi: ExtensionAPI,
+  target: string,
+  lines = 120,
+  timeout = 3000,
+): Promise<string | null> {
+  const res = await pi.exec("hc", ["read", target, "--lines", String(lines)], { timeout });
+  if (res.code !== 0) return null;
+  const trimmed = res.stdout.trim();
+  return trimmed ? trimmed : null;
+}
+
 export async function listChildTerminals(
   pi: ExtensionAPI,
   parentAddress: string,
   includeFinished = false,
 ): Promise<TerminalDetail[]> {
-  const args = includeFinished ? ["ls", "--all", "--json"] : ["ls", "--json"];
+  const args = [
+    "ls",
+    "--label",
+    `orchestrator.parent=${parentAddress}`,
+    ...(includeFinished ? ["--all"] : []),
+    "--json",
+  ];
   const res = await pi.exec("hc", args, { timeout: 3000 });
   if (res.code !== 0 || !res.stdout.trim()) return [];
 
@@ -99,12 +117,10 @@ export async function listChildTerminals(
     return [];
   }
 
-  const items = lsData.terminals ?? [];
-  const details = await Promise.all(
-    items
-      .filter((t) => t.address !== parentAddress)
-      .map((t) => getTerminal(pi, t.address, 2000)),
-  );
+  const items = (lsData.terminals ?? []).filter((t) => t.address !== parentAddress);
+  if (items.length === 0) return [];
+
+  const details = await Promise.all(items.map((t) => getTerminal(pi, t.address, 2000)));
 
   return details.filter(
     (d): d is TerminalDetail =>

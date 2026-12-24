@@ -37,6 +37,8 @@ export interface RoleSpec {
   singleton: boolean;
   tools?: string[];
   prompt?: string;
+  maxTurnsHint?: number;
+  waitTimeout?: number;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
 }
@@ -44,6 +46,8 @@ export interface RoleSpec {
 export interface LayoutConfig {
   maxStackPanes: number;
   taskFileThreshold: number;
+  taskFileLineThreshold: number;
+  defaultWaitTimeout: number;
   autoCloseOnDone: boolean;
   notifyParent?: boolean;
   taskDir?: string;
@@ -120,8 +124,14 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     if (typeof layer.layout.maxStackPanes === "number" && layer.layout.maxStackPanes >= 1) {
       target.layout.maxStackPanes = Math.floor(layer.layout.maxStackPanes);
     }
-    if (typeof layer.layout.taskFileThreshold === "number" && layer.layout.taskFileThreshold >= 100) {
+    if (typeof layer.layout.taskFileThreshold === "number" && Number.isFinite(layer.layout.taskFileThreshold) && layer.layout.taskFileThreshold >= 100) {
       target.layout.taskFileThreshold = Math.floor(layer.layout.taskFileThreshold);
+    }
+    if (typeof layer.layout.taskFileLineThreshold === "number" && Number.isFinite(layer.layout.taskFileLineThreshold) && layer.layout.taskFileLineThreshold >= 5) {
+      target.layout.taskFileLineThreshold = Math.floor(layer.layout.taskFileLineThreshold);
+    }
+    if (typeof layer.layout.defaultWaitTimeout === "number" && Number.isFinite(layer.layout.defaultWaitTimeout) && layer.layout.defaultWaitTimeout >= 10) {
+      target.layout.defaultWaitTimeout = Math.floor(layer.layout.defaultWaitTimeout);
     }
     if (typeof layer.layout.autoCloseOnDone === "boolean") {
       target.layout.autoCloseOnDone = layer.layout.autoCloseOnDone;
@@ -184,6 +194,15 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
       const thinking =
         spec.thinking && VALID_THINKING.has(spec.thinking) ? spec.thinking : prev?.thinking;
 
+      const maxTurnsHint =
+        typeof spec.maxTurnsHint === "number" && Number.isFinite(spec.maxTurnsHint) && spec.maxTurnsHint >= 1
+          ? Math.floor(spec.maxTurnsHint)
+          : prev?.maxTurnsHint;
+      const waitTimeout =
+        typeof spec.waitTimeout === "number" && Number.isFinite(spec.waitTimeout) && spec.waitTimeout >= 10
+          ? Math.floor(spec.waitTimeout)
+          : prev?.waitTimeout;
+
       target.roles[roleId] = {
         description: spec.description ?? prev?.description,
         tier,
@@ -194,6 +213,8 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         singleton: spec.singleton ?? prev?.singleton ?? true,
         tools: spec.tools ?? prev?.tools,
         prompt: spec.prompt ?? prev?.prompt,
+        maxTurnsHint,
+        waitTimeout,
         allowGitCommit: spec.allowGitCommit ?? prev?.allowGitCommit ?? false,
         allowNestedDispatch: spec.allowNestedDispatch ?? prev?.allowNestedDispatch ?? false,
       };
@@ -238,7 +259,9 @@ export function loadHarnessConfig(cwd: string): HarnessConfig {
     },
     layout: {
       maxStackPanes: 3,
-      taskFileThreshold: 500,
+      taskFileThreshold: 2500,
+      taskFileLineThreshold: 40,
+      defaultWaitTimeout: 600,
       autoCloseOnDone: true,
       notifyParent: false,
     },

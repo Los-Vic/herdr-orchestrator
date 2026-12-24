@@ -15,7 +15,9 @@
   },
   "layout": {
     "maxStackPanes": 3,
-    "taskFileThreshold": 500,
+    "taskFileThreshold": 2500,
+    "taskFileLineThreshold": 40,
+    "defaultWaitTimeout": 600,
     "autoCloseOnDone": true
   },
   "tiers": {
@@ -56,16 +58,18 @@
       "placement": "split",
       "writable": false,
       "singleton": false,
+      "maxTurnsHint": 12,
       "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "reviewer": {
       "description": "独立只读审查角色（基于 diff 与契约进行代码审查）",
       "tier": "plan",
-      "thinking": "high",
+      "thinking": "medium",
       "terminal": "review",
       "placement": "split",
       "writable": false,
       "singleton": true,
+      "maxTurnsHint": 12,
       "tools": ["read", "grep", "find", "ls", "bash"]
     }
   }

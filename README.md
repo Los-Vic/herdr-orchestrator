@@ -4,9 +4,10 @@
 
 ## 功能概览
 
-- **`herdr_dispatch` 工具**：按 `harness.json` 中定义的角色启动或复用子 Agent 终端，自动完成模型/thinking/工具权限注入。
+- **`herdr_dispatch` 工具**：按 `harness.json` 中定义的角色启动或复用子 Agent 终端，自动完成模型/thinking/工具权限注入；支持 `wait: true` 同步等待单任务回报（或 `wait: false` 并行派单后统一等待）。
 - **Master-Stack 分屏布局**：自动将子终端排布到右侧分屏栈（超出 `maxStackPanes` 时优先回收空闲只读窗格，否则回落到新 Tab），并支持任务完成后自动清理（`autoCloseOnDone`）。
-- **长任务落盘**：当任务描述超过 `taskFileThreshold` 字符或 10 行时，自动写入 Markdown 任务单并指示子 Agent 读取执行，避免终端输入截断。
+- **长任务落盘**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时，自动写入 Markdown 任务单并指示子 Agent 读取执行，避免终端输入截断。
+- **轮次预算提示**：角色配置 `maxTurnsHint` 时，自动向任务文本注入聚焦收口提示（任务已含预算提示时自动去重）。
 - **多层安全护栏**：
   - 只读角色拦截 `write` / `edit`
   - 子角色默认拦截 `git commit/push/merge/rebase/reset/...` 与嵌套派生子终端
@@ -32,7 +33,7 @@
 pi install git:github.com/Los-Vic/herdr-orchestrator
 
 # 锁定到指定版本 tag
-pi install git:github.com/Los-Vic/herdr-orchestrator@v0.1.0
+pi install git:github.com/Los-Vic/herdr-orchestrator@v0.2.0
 ```
 
 临时试用（不写入配置）：
@@ -64,17 +65,25 @@ cp harness.example.json ~/.pi/agent/harness.json
 3. 环境变量覆盖：`PI_HARNESS_TIER_<TIER_NAME>=<provider>/<model>[:<thinking>]`
    - 例如：`PI_HARNESS_TIER_FAST=google/gemini-2.5-flash:low`
 
+### 单任务同步 / 并行异步最佳实践
+
+- **单任务派单**：传 `wait: true`（可按需指定 `waitTimeout`），一次工具调用即可等待回报、自动回收并在未走 `hc send` 时抓取尾部屏幕输出（`tailOutput`），省去父会话胶水轮次。
+- **并行多任务派单**：每个 `herdr_dispatch` 传 `wait: false`，随后在独立 bash 轮次执行 `hc wait --children all --timeout 600`（或 `--children any`）；严禁把 `hc wait` 与其它工具混在同一批调用。
+- **避免重复劳动与读屏轮询**：派单后主会话不重复做子代理正在执行的调查/审查，也不中途循环执行 `hc read`。
+
 ### 主要配置字段
 
 | 字段 | 说明 |
 |---|---|
 | `commands` | 注册为 `/<name>` 的档位切换命令，指向 `tiers` 中的某个档位 |
 | `layout.maxStackPanes` | 右侧分屏栈最大窗格数（默认 `3`） |
-| `layout.taskFileThreshold` | 超过该字符数自动落盘为 Markdown 任务单（默认 `500`） |
+| `layout.taskFileThreshold` | 超过该字符数自动落盘为 Markdown 任务单（默认 `2500`） |
+| `layout.taskFileLineThreshold` | 超过该行数自动落盘为 Markdown 任务单（默认 `40`） |
+| `layout.defaultWaitTimeout` | `wait: true` 时的默认等待超时秒数（默认 `600`） |
 | `layout.autoCloseOnDone` | 子终端完成任务后是否自动关闭窗格并清理（默认 `true`） |
 | `layout.taskDir` | 自定义任务单目录（默认存放于 `~/.pi/agent/herdr-tasks/<workspace-hash>`） |
 | `tiers.<id>` | 模型档位：`provider`、`model`、`thinking`（`off\|minimal\|low\|medium\|high\|xhigh\|max`） |
-| `roles.<id>` | 子 Agent 角色：`tier`、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`allowGitCommit`、`allowNestedDispatch` |
+| `roles.<id>` | 子 Agent 角色：`tier`、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`maxTurnsHint`、`waitTimeout`、`allowGitCommit`、`allowNestedDispatch` |
 
 ## 更新与卸载
 
