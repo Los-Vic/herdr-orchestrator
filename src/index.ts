@@ -178,7 +178,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         deep: { tier: "deep", description: "切换至深度推理档位" },
         exec: { tier: "fast", description: "切换至快速执行档位" },
       },
-      layout: { maxStackPanes: 3, taskFileThreshold: 500, autoCloseOnDone: true },
+      layout: { maxStackPanes: 3, taskFileThreshold: 500, autoCloseOnDone: true, notifyParent: false },
       tiers: {},
       roles: {},
     };
@@ -399,6 +399,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         "run",
         "--bg",
         "--json",
+        ...(config.layout.notifyParent ? [] : ["--no-notify"]),
         "--name",
         termName,
         "--label",

@@ -45,6 +45,7 @@ export interface LayoutConfig {
   maxStackPanes: number;
   taskFileThreshold: number;
   autoCloseOnDone: boolean;
+  notifyParent?: boolean;
   taskDir?: string;
 }
 
@@ -124,6 +125,9 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     }
     if (typeof layer.layout.autoCloseOnDone === "boolean") {
       target.layout.autoCloseOnDone = layer.layout.autoCloseOnDone;
+    }
+    if (typeof layer.layout.notifyParent === "boolean") {
+      target.layout.notifyParent = layer.layout.notifyParent;
     }
     if (typeof layer.layout.taskDir === "string") {
       target.layout.taskDir = layer.layout.taskDir.trim() || undefined;
@@ -236,6 +240,7 @@ export function loadHarnessConfig(cwd: string): HarnessConfig {
       maxStackPanes: 3,
       taskFileThreshold: 500,
       autoCloseOnDone: true,
+      notifyParent: false,
     },
     tiers: {},
     roles: {},
