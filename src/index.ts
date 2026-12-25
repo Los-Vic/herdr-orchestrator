@@ -4,13 +4,17 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import {
   type HarnessConfig,
+  type ResolvedRoleModel,
   type ThinkingLevel,
   VALID_THINKING,
+  cloneBuiltinRoles,
   detectCurrentRole,
   getTaskStorageDir,
   loadHarnessConfig,
+  resolveRoleModel,
 } from "./config.ts";
 import { registerOrchestratorGuards } from "./guards.ts";
+import { registerRolesCommand } from "./roles-command.ts";
 import {
   attachSplitLayout,
   closeWorkerTerminal,
@@ -291,7 +295,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         notifyParent: false,
       },
       tiers: {},
-      roles: {},
+      roles: cloneBuiltinRoles(),
     };
   }
 
@@ -311,6 +315,8 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
   if (currentRole) {
     return;
   }
+
+  registerRolesCommand(pi);
 
   const autoReapIfNeeded = async (ctx: ExtensionContext): Promise<TerminalDetail[] | null> => {
     const parentAddress = process.env.HC_TERMINAL_ID;
@@ -357,10 +363,11 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     name: "herdr_dispatch",
     label: "Herdr Dispatch",
     description:
-      "Launch or reuse a configured sub-agent role (from ~/.pi/agent/harness.json and .pi/harness.json) in a Herdr split pane, handling layout placement and long-task file staging automatically.",
-    promptSnippet: "Dispatch or reuse a configured sub-agent role in a Herdr split pane",
+      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) in a Herdr split pane, handling layout placement, model tier/inheritance resolution, and long-task file staging automatically.",
+    promptSnippet:
+      "Dispatch or reuse a sub-agent role (built-in: scout, implementer, reviewer) in a Herdr split pane",
     promptGuidelines: [
-      "Use herdr_dispatch to delegate tasks to configured sub-agent roles instead of manually constructing hc run or herdr-app split commands.",
+      "Use herdr_dispatch to delegate tasks to sub-agent roles (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) instead of manually constructing hc run or herdr-app split commands.",
       "For single-worker dispatch, prefer wait: true to wait synchronously and eliminate extra parent glue turns.",
       "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and wait until all finish; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
       "Never mix `hc wait` with other tool calls in the same batch.",
@@ -369,7 +376,8 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     parameters: Type.Object({
       role: Type.Optional(
         Type.String({
-          description: "Role ID configured in harness.json (single-worker mode; omit when using `workers`)",
+          description:
+            "Role ID (built-in presets: scout, implementer, reviewer; or custom roles via /roles / harness.json; single-worker mode, omit when using `workers`)",
         }),
       ),
       task: Type.Optional(
@@ -408,7 +416,8 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         Type.Array(
           Type.Object({
             role: Type.String({
-              description: "Role ID configured in harness.json",
+              description:
+                "Role ID (built-in presets: scout, implementer, reviewer; or custom roles via /roles / harness.json)",
             }),
             task: Type.String({
               description: "Task specification for this sub-agent",
@@ -477,16 +486,20 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
       const config = loadHarnessConfig(ctx.cwd);
       const focusChild = params.focus ?? false;
 
+      const parentThinking =
+        (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined) ??
+        ctx.thinkingLevel;
+
       type PreparedItem = {
         role: string;
         task: string;
         reuse: boolean;
         roleSpec: HarnessConfig["roles"][string];
-        tier: HarnessConfig["tiers"][string];
-        thinking: ThinkingLevel;
+        resolved: ResolvedRoleModel;
         termName: string;
         promptAbs?: string;
         nameIgnoredWarning?: string;
+        tierFallbackWarning?: string;
         existing: TerminalDetail | null;
       };
 
@@ -500,18 +513,21 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         if (!roleSpec) {
           const available = Object.keys(config.roles).join(", ") || "(none)";
           throw new Error(
-            `未找到角色 "${item.role}"。当前可用角色: ${available}（检查 ~/.pi/agent/harness.json 或 .pi/harness.json）。`,
+            `未找到角色 "${item.role}"。当前可用角色: ${available}（检查 /roles、~/.pi/agent/harness.json 或 .pi/harness.json）。`,
           );
         }
 
-        const tier = config.tiers[roleSpec.tier];
-        if (!tier) {
-          throw new Error(
-            `角色 "${item.role}" 绑定的档位 "${roleSpec.tier}" 未定义，请检查 ~/.pi/agent/harness.json。`,
-          );
-        }
+        const resolved = resolveRoleModel(
+          item.role,
+          roleSpec,
+          config,
+          ctx.model,
+          parentThinking,
+        );
+        const tierFallbackWarning = resolved.fallbackFromTier
+          ? `档位 "${resolved.fallbackFromTier}" 未定义，已自动继承主会话模型 ${resolved.provider}/${resolved.model}`
+          : undefined;
 
-        const thinking: ThinkingLevel = roleSpec.thinking ?? tier.thinking;
         const requestedName = item.name?.trim().toLowerCase();
         let termName: string;
         let nameIgnoredWarning: string | undefined;
@@ -559,11 +575,11 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           task: item.task,
           reuse: item.reuse ?? true,
           roleSpec,
-          tier,
-          thinking,
+          resolved,
           termName,
           promptAbs,
           nameIgnoredWarning,
+          tierFallbackWarning,
           existing: null,
         });
       }
@@ -594,6 +610,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         initialTurn: number;
         waitTimeoutDefault: number;
         nameIgnoredWarning?: string;
+        tierFallbackWarning?: string;
         status?: "completed" | "timeout" | "aborted";
         reportDeliveredViaHcSend?: boolean;
         waitResult?: Record<string, unknown>;
@@ -641,13 +658,14 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
               termName: item.termName,
               childAddress: existing.address,
               reused: true,
-              tierId: item.roleSpec.tier,
-              model: `${item.tier.provider}/${item.tier.model}:${item.thinking}`,
+              tierId: item.resolved.tierId,
+              model: `${item.resolved.provider}/${item.resolved.model}:${item.resolved.thinking}`,
               layout,
               taskFile,
               initialTurn: existing.turn,
               waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
               nameIgnoredWarning: item.nameIgnoredWarning,
+              tierFallbackWarning: item.tierFallbackWarning,
             };
           }
 
@@ -661,11 +679,11 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         const piArgs: string[] = [
           "pi",
           "--provider",
-          item.tier.provider,
+          item.resolved.provider,
           "--model",
-          item.tier.model,
+          item.resolved.model,
           "--thinking",
-          item.thinking,
+          item.resolved.thinking,
           "--role",
           item.role,
         ];
@@ -697,7 +715,12 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         ];
 
         onUpdate?.({
-          content: [{ type: "text", text: `Starting ${item.termName} (${item.tier.model}:${item.thinking})...` }],
+          content: [
+            {
+              type: "text",
+              text: `Starting ${item.termName} (${item.resolved.model}:${item.resolved.thinking})...`,
+            },
+          ],
           details: { phase: "launch", role: item.role, terminal: item.termName },
         });
 
@@ -767,13 +790,14 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           termName: item.termName,
           childAddress,
           reused: false,
-          tierId: item.roleSpec.tier,
-          model: `${item.tier.provider}/${item.tier.model}:${item.thinking}`,
+          tierId: item.resolved.tierId,
+          model: `${item.resolved.provider}/${item.resolved.model}:${item.resolved.thinking}`,
           layout,
           taskFile,
           initialTurn: 0,
           waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
           nameIgnoredWarning: item.nameIgnoredWarning,
+          tierFallbackWarning: item.tierFallbackWarning,
         };
       };
 
@@ -798,6 +822,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           layout: w.layout,
           taskFile: w.taskFile,
           ...(w.nameIgnoredWarning ? { nameIgnoredWarning: w.nameIgnoredWarning } : {}),
+          ...(w.tierFallbackWarning ? { tierFallbackWarning: w.tierFallbackWarning } : {}),
         };
         if (status === "dispatched") {
           base.nextStep = `hc wait ${w.termName}`;

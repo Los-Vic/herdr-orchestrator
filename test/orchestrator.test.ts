@@ -43,7 +43,18 @@ if (typeof module.registerHooks === "function") {
   });
 }
 
-const { loadHarnessConfig } = await import("../src/config.ts");
+const {
+  BUILTIN_ROLES,
+  getConfigFilePath,
+  loadHarnessConfig,
+  loadHarnessConfigWithSources,
+  readRawHarnessFile,
+  removeRoleFromConfig,
+  resolveRoleModel,
+  restoreRoleInConfig,
+  saveRoleToConfig,
+  saveTierToConfig,
+} = await import("../src/config.ts");
 const { stripShellDataPayloads } = await import("../src/guards.ts");
 const {
   attachSplitLayout,
@@ -53,6 +64,7 @@ const {
   reapFinishedWorkers,
 } = await import("../src/herdr-cli.ts");
 const { default: herdrOrchestrator, buildDispatchPayload } = await import("../src/index.ts");
+const { getRolesArgumentCompletions } = await import("../src/roles-command.ts");
 
 const tempDirs: string[] = [];
 
@@ -152,6 +164,845 @@ describe("loadHarnessConfig", () => {
       } else {
         process.env.PI_CODING_AGENT_DIR = prevAgentDir;
       }
+    }
+  });
+
+  it("loads BUILTIN_ROLES out of the box, supports null clearing/masking, and tracks sources", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevEnvTier = process.env.PI_HARNESS_TIER_FAST;
+    const agentDir = makeTempDir("herdr-builtin-agent-");
+    const cwd = makeTempDir("herdr-builtin-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.PI_HARNESS_TIER_FAST;
+
+    try {
+      const zero = loadHarnessConfigWithSources(cwd);
+      assert.deepEqual(Object.keys(zero.config.roles).sort(), ["implementer", "reviewer", "scout"]);
+      assert.equal(zero.roleSources.implementer, "builtin");
+      assert.equal(zero.roleSources.scout, "builtin");
+      assert.equal(zero.roleSources.reviewer, "builtin");
+      assert.deepEqual(zero.disabledBuiltinRoles, []);
+      assert.equal(zero.hasGlobalFile, false);
+      assert.equal(zero.hasProjectFile, false);
+      // Verify deep clone isolation
+      zero.config.roles.scout.tools?.push("write");
+      assert.ok(!BUILTIN_ROLES.scout.tools?.includes("write"));
+
+      // Global overrides reviewer partially, masks scout, clears optional fields
+      fs.writeFileSync(
+        path.join(agentDir, "harness.json"),
+        JSON.stringify({
+          tiers: {
+            plan: { provider: "anthropic", model: "claude-sonnet-4-6", thinking: "medium" },
+          },
+          roles: {
+            reviewer: {
+              tier: "",
+              thinking: "inherit",
+              tools: [],
+              maxTurnsHint: null,
+              waitTimeout: null,
+              description: null,
+              prompt: null,
+            },
+            scout: null,
+            custom: {
+              terminal: "custom",
+              placement: "tab",
+              writable: false,
+              singleton: false,
+              tools: [" read ", "", "grep"],
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      // Project overrides implementer.tier to null (-> inherit) and sets env tier
+      process.env.PI_HARNESS_TIER_FAST = "google/gemini-2.5-flash:low";
+      const piDir = path.join(cwd, ".pi");
+      fs.mkdirSync(piDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(piDir, "harness.json"),
+        JSON.stringify({
+          roles: {
+            implementer: { tier: null },
+          },
+        }),
+        "utf8",
+      );
+
+      const loaded = loadHarnessConfigWithSources(cwd);
+      assert.equal(loaded.hasGlobalFile, true);
+      assert.equal(loaded.hasProjectFile, true);
+      assert.deepEqual(loaded.disabledBuiltinRoles, ["scout"]);
+      assert.equal(loaded.config.roles.scout, undefined);
+      assert.equal(loaded.roleSources.reviewer, "global");
+      assert.equal(loaded.roleSources.implementer, "project");
+      assert.equal(loaded.roleSources.custom, "global");
+      assert.equal(loaded.tierSources.plan, "global");
+      assert.equal(loaded.tierSources.fast, "env");
+      assert.equal(loaded.config.roles.reviewer.tier, "inherit");
+      assert.equal(loaded.config.roles.reviewer.thinking, undefined);
+      assert.equal(loaded.config.roles.reviewer.tools, undefined);
+      assert.equal(loaded.config.roles.reviewer.maxTurnsHint, undefined);
+      assert.equal(loaded.config.roles.reviewer.waitTimeout, undefined);
+      assert.equal(loaded.config.roles.reviewer.description, undefined);
+      assert.equal(loaded.config.roles.reviewer.prompt, undefined);
+      assert.equal(loaded.config.roles.implementer.tier, "inherit");
+      assert.deepEqual(loaded.config.roles.custom.tools, ["read", "grep"]);
+      assert.equal(loaded.config.roles.custom.tier, undefined);
+
+      // Restore masked builtin role
+      const restored = restoreRoleInConfig(cwd, "global", "scout");
+      assert.equal(restored.restored, true);
+      const afterRestore = loadHarnessConfigWithSources(cwd);
+      assert.deepEqual(afterRestore.disabledBuiltinRoles, []);
+      assert.equal(afterRestore.roleSources.scout, "builtin");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevEnvTier === undefined) delete process.env.PI_HARNESS_TIER_FAST;
+      else process.env.PI_HARNESS_TIER_FAST = prevEnvTier;
+    }
+  });
+});
+
+describe("resolveRoleModel", () => {
+  const baseLayout = {
+    maxStackPanes: 3,
+    taskFileThreshold: 2500,
+    taskFileLineThreshold: 40,
+    defaultWaitTimeout: 600,
+    autoCloseOnDone: true,
+  };
+
+  it("resolves explicit tier, inherit, omitted tier, silent fallback, warning fallback, and errors", () => {
+    const emptyCfg = { commands: {}, layout: baseLayout, tiers: {}, roles: {} };
+    const partialCfg = {
+      commands: {},
+      layout: baseLayout,
+      tiers: { plan: { provider: "anthropic", model: "sonnet", thinking: "low" as const } },
+      roles: {},
+    };
+    const parentModel = { provider: "google", id: "gemini-2.5-pro" };
+
+    // Explicit tier hit
+    const explicitHit = resolveRoleModel(
+      "reviewer",
+      { ...BUILTIN_ROLES.reviewer, thinking: "high" },
+      partialCfg,
+      parentModel,
+      "minimal",
+    );
+    assert.deepEqual(explicitHit, {
+      provider: "anthropic",
+      model: "sonnet",
+      thinking: "high",
+      tierId: "plan",
+      inherited: false,
+    });
+
+    // Explicit tier without role thinking override uses tier thinking
+    const tierDefaultThinking = resolveRoleModel(
+      "reviewer",
+      { ...BUILTIN_ROLES.reviewer, thinking: undefined },
+      partialCfg,
+      parentModel,
+      "high",
+    );
+    assert.equal(tierDefaultThinking.thinking, "low");
+
+    // tier: "inherit"
+    const inheritExplicit = resolveRoleModel(
+      "worker",
+      { tier: "inherit", terminal: "w", placement: "split", writable: false, singleton: true },
+      partialCfg,
+      parentModel,
+      "high",
+    );
+    assert.deepEqual(inheritExplicit, {
+      provider: "google",
+      model: "gemini-2.5-pro",
+      thinking: "high",
+      tierId: "inherit",
+      inherited: true,
+    });
+
+    // Omitted tier inherits parent model and defaults thinking to medium if parentThinking absent
+    const inheritOmitted = resolveRoleModel(
+      "worker",
+      { terminal: "w", placement: "split", writable: false, singleton: true },
+      emptyCfg,
+      parentModel,
+    );
+    assert.deepEqual(inheritOmitted, {
+      provider: "google",
+      model: "gemini-2.5-pro",
+      thinking: "medium",
+      tierId: "inherit",
+      inherited: true,
+    });
+
+    // Empty tiers => silent fallback (no fallbackFromTier)
+    const silentFallback = resolveRoleModel(
+      "scout",
+      BUILTIN_ROLES.scout,
+      emptyCfg,
+      parentModel,
+      "low",
+    );
+    assert.equal(silentFallback.inherited, true);
+    assert.equal(silentFallback.tierId, "inherit");
+    assert.equal(silentFallback.thinking, "low");
+    assert.equal(silentFallback.fallbackFromTier, undefined);
+
+    // Non-empty tiers with missing tier => fallback with fallbackFromTier
+    const warnFallback = resolveRoleModel(
+      "scout",
+      BUILTIN_ROLES.scout,
+      partialCfg,
+      parentModel,
+      "xhigh",
+    );
+    assert.equal(warnFallback.inherited, true);
+    assert.equal(warnFallback.fallbackFromTier, "lite");
+    assert.equal(warnFallback.thinking, "xhigh");
+
+    // Errors when no parent model
+    assert.throws(
+      () =>
+        resolveRoleModel(
+          "worker",
+          { tier: "inherit", terminal: "w", placement: "split", writable: false, singleton: true },
+          emptyCfg,
+        ),
+      /继承主会话模型/,
+    );
+    assert.throws(
+      () => resolveRoleModel("scout", BUILTIN_ROLES.scout, emptyCfg),
+      /绑定的档位 "lite" 未定义/,
+    );
+  });
+});
+
+describe("config persistence helpers", () => {
+  it("supports save/remove(delete vs mask)/restore roles and saveTierToConfig", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-persist-agent-");
+    const cwd = makeTempDir("herdr-persist-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    try {
+      // Save custom role to global
+      const savedPath = saveRoleToConfig(cwd, "global", "Researcher", {
+        tier: "inherit",
+        terminal: "research",
+        placement: "bg",
+        writable: false,
+        singleton: false,
+      });
+      assert.equal(savedPath, getConfigFilePath(cwd, "global"));
+      assert.ok(loadHarnessConfig(cwd).roles.researcher);
+
+      // Remove custom role deletes it cleanly
+      const delCustom = removeRoleFromConfig(cwd, "global", "researcher");
+      assert.equal(delCustom.action, "deleted");
+      assert.equal(loadHarnessConfig(cwd).roles.researcher, undefined);
+      assert.equal(readRawHarnessFile(savedPath).roles, undefined);
+
+      // Remove builtin role masks it with null
+      const maskBuiltin = removeRoleFromConfig(cwd, "global", "scout");
+      assert.equal(maskBuiltin.action, "masked");
+      assert.equal(readRawHarnessFile(savedPath).roles?.scout, null);
+      assert.deepEqual(loadHarnessConfigWithSources(cwd).disabledBuiltinRoles, ["scout"]);
+
+      // Removing non-existent custom role is noop
+      const noop = removeRoleFromConfig(cwd, "global", "does-not-exist");
+      assert.equal(noop.action, "noop");
+
+      // Restore masked role
+      const restored = restoreRoleInConfig(cwd, "global", "scout");
+      assert.equal(restored.restored, true);
+      assert.ok(loadHarnessConfig(cwd).roles.scout);
+
+      // Save tier in global, mask it in project, then delete from global
+      saveTierToConfig(cwd, "global", "fast", {
+        provider: "google",
+        model: "gemini-2.5-flash",
+        thinking: "medium",
+      });
+      assert.equal(loadHarnessConfig(cwd).tiers.fast.model, "gemini-2.5-flash");
+
+      saveTierToConfig(cwd, "project", "fast", null);
+      assert.equal(loadHarnessConfig(cwd).tiers.fast, undefined);
+      assert.equal(readRawHarnessFile(getConfigFilePath(cwd, "project")).tiers?.fast, null);
+
+      saveTierToConfig(cwd, "global", "fast", null);
+      assert.equal(readRawHarnessFile(getConfigFilePath(cwd, "global")).tiers, undefined);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+  });
+
+  it("merges role edits incrementally, ignores undefined keys, keeps explicit null, and checks valid lower tiers", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-merge-agent-");
+    const cwd = makeTempDir("herdr-merge-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    try {
+      const globalPath = getConfigFilePath(cwd, "global");
+      const projectPath = getConfigFilePath(cwd, "project");
+
+      // Two consecutive edits to builtin role "scout" in global preserve both fields
+      saveRoleToConfig(cwd, "global", "scout", { maxTurnsHint: 20 });
+      saveRoleToConfig(cwd, "global", "scout", {
+        terminal: "scout-custom",
+        description: undefined,
+      });
+      const scoutRaw = readRawHarnessFile(globalPath).roles?.scout;
+      assert.equal(scoutRaw?.maxTurnsHint, 20);
+      assert.equal(scoutRaw?.terminal, "scout-custom");
+      assert.equal(Object.prototype.hasOwnProperty.call(scoutRaw ?? {}, "description"), false);
+
+      // Explicit null overrides previous value
+      saveRoleToConfig(cwd, "global", "scout", { maxTurnsHint: null });
+      assert.equal(readRawHarnessFile(globalPath).roles?.scout?.maxTurnsHint, null);
+      assert.equal(readRawHarnessFile(globalPath).roles?.scout?.terminal, "scout-custom");
+      assert.equal(loadHarnessConfig(cwd).roles.scout.maxTurnsHint, undefined);
+      assert.equal(loadHarnessConfig(cwd).roles.scout.terminal, "scout-custom");
+
+      // Replacing a null mask writes the new partial spec cleanly
+      const rawWithMask = readRawHarnessFile(globalPath);
+      rawWithMask.roles = { ...(rawWithMask.roles ?? {}), masked: null };
+      fs.writeFileSync(globalPath, `${JSON.stringify(rawWithMask, null, 2)}\n`, "utf8");
+      saveRoleToConfig(cwd, "global", "masked", { terminal: "unmasked", writable: true });
+      assert.deepEqual(readRawHarnessFile(globalPath).roles?.masked, {
+        terminal: "unmasked",
+        writable: true,
+      });
+
+      // Incomplete global tier (missing model) should not cause project deletion to write a null mask
+      fs.writeFileSync(
+        globalPath,
+        JSON.stringify({
+          tiers: {
+            broken: { provider: "google", thinking: "low" },
+          },
+        }),
+        "utf8",
+      );
+      saveTierToConfig(cwd, "project", "broken", {
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+      });
+      saveTierToConfig(cwd, "project", "broken", null);
+      assert.equal(readRawHarnessFile(projectPath).tiers, undefined);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+  });
+});
+
+describe("herdr_dispatch zero-config builtin inheritance", () => {
+  it("dispatches built-in scout inheriting ctx.model and pi.getThinkingLevel without harness.json", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-zero-agent-");
+    const cwd = makeTempDir("herdr-zero-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-zero";
+
+    const calls: string[] = [];
+    let dispatchTool: { execute: Function } | undefined;
+
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      getThinkingLevel: () => "high",
+      on: () => {},
+      registerTool: (tool: { name: string; execute: Function }) => {
+        if (tool.name === "herdr_dispatch") dispatchTool = tool;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "get" && args[1] === "scout") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          return { code: 0, stdout: JSON.stringify({ address: "c-zero" }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait") {
+          return { code: 0, stdout: "ready", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return { code: 0, stdout: "sent", stderr: "" };
+        }
+        if (cmd === "herdr-app") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "google-vertex", id: "gemini-2.5-pro" },
+      ui: {
+        setStatus: () => {},
+        notify: () => {},
+        select: async () => undefined,
+      },
+    };
+
+    try {
+      herdrOrchestrator(mockPi as never);
+      const res = await dispatchTool!.execute(
+        "call-zero",
+        { role: "scout", task: "scan codebase" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(res.details.status, "dispatched");
+      assert.equal(res.details.tier, "inherit");
+      assert.equal(res.details.model, "google-vertex/gemini-2.5-pro:high");
+      assert.equal(res.details.tierFallbackWarning, undefined);
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.startsWith("hc run ") &&
+            c.includes("--provider google-vertex --model gemini-2.5-pro --thinking high --role scout"),
+        ),
+      );
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+    }
+  });
+
+  it("includes tierFallbackWarning when tiers is non-empty and role tier is missing", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-warn-agent-");
+    const cwd = makeTempDir("herdr-warn-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-warn";
+
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        tiers: { deep: { provider: "anthropic", model: "claude-opus-4-6", thinking: "high" } },
+      }),
+      "utf8",
+    );
+
+    let dispatchTool: { execute: Function } | undefined;
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      getThinkingLevel: () => "medium",
+      on: () => {},
+      registerTool: (tool: { name: string; execute: Function }) => {
+        if (tool.name === "herdr_dispatch") dispatchTool = tool;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "get") return { code: 1, stdout: "", stderr: "" };
+        if (cmd === "hc" && args[0] === "run") {
+          return { code: 0, stdout: JSON.stringify({ address: "c-warn" }), stderr: "" };
+        }
+        if (cmd === "herdr-app") return { code: 1, stdout: "", stderr: "" };
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "openai", id: "gpt-5" },
+      ui: { setStatus: () => {}, notify: () => {}, select: async () => undefined },
+    };
+
+    try {
+      herdrOrchestrator(mockPi as never);
+      const res = await dispatchTool!.execute(
+        "call-warn",
+        { role: "implementer", task: "do work" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(res.details.tier, "inherit");
+      assert.equal(res.details.model, "openai/gpt-5:medium");
+      assert.match(String(res.details.tierFallbackWarning), /fast/);
+      assert.match(String(res.details.tierFallbackWarning), /openai\/gpt-5/);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+    }
+  });
+});
+
+describe("/roles command", () => {
+  function setupRolesHarness() {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-roles-agent-");
+    const cwd = makeTempDir("herdr-roles-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-roles";
+
+    const commands = new Map<string, { handler: Function; getArgumentCompletions?: Function }>();
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: (name: string, cmd: { handler: Function; getArgumentCompletions?: Function }) => {
+        commands.set(name, cmd);
+      },
+      registerTool: () => {},
+      on: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    };
+
+    herdrOrchestrator(mockPi as never);
+
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const makeCtx = (overrides: {
+      selectQueue?: Array<string | undefined>;
+      inputQueue?: Array<string | undefined>;
+      confirmQueue?: boolean[];
+      hasUI?: boolean;
+      scopedModels?: Array<{ model: { provider: string; id: string } }>;
+      availableModels?: Array<{ provider: string; id: string }>;
+    } = {}) => {
+      const selectQueue = [...(overrides.selectQueue ?? [])];
+      const inputQueue = [...(overrides.inputQueue ?? [])];
+      const confirmQueue = [...(overrides.confirmQueue ?? [])];
+      return {
+        cwd,
+        hasUI: overrides.hasUI ?? true,
+        model: { provider: "google", id: "gemini-2.5-pro" },
+        scopedModels: overrides.scopedModels ?? [],
+        modelRegistry: {
+          getAvailable: () => overrides.availableModels ?? [],
+        },
+        ui: {
+          setStatus: () => {},
+          notify: (msg: string, level = "info") => notifications.push({ msg, level }),
+          select: async (_title: string, _opts: string[]) => selectQueue.shift(),
+          input: async (_title: string, _ph?: string) => inputQueue.shift(),
+          confirm: async (_title: string, _msg: string) => confirmQueue.shift() ?? false,
+        },
+      };
+    };
+
+    return {
+      rolesCmd: commands.get("roles")!,
+      agentDir,
+      cwd,
+      notifications,
+      makeCtx,
+      cleanup: () => {
+        if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+        if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+        else process.env.HC_TERMINAL_ID = prevHcId;
+      },
+    };
+  }
+
+  it("supports list, show, add, edit, remove, reset, tiers, init and autocompletions", async () => {
+    const h = setupRolesHarness();
+    try {
+      // list (default)
+      await h.rolesCmd.handler("", h.makeCtx());
+      assert.match(h.notifications.at(-1)!.msg, /implementer \[builtin\]/);
+      assert.match(h.notifications.at(-1)!.msg, /scout \[builtin\]/);
+      assert.match(h.notifications.at(-1)!.msg, /reviewer \[builtin\]/);
+      assert.match(h.notifications.at(-1)!.msg, /inherit -> google\/gemini-2\.5-pro:medium/);
+
+      // show
+      await h.rolesCmd.handler("show scout", h.makeCtx());
+      assert.match(h.notifications.at(-1)!.msg, /角色: scout \[builtin\]/);
+      assert.match(h.notifications.at(-1)!.msg, /maxTurnsHint: 12/);
+
+      // add custom role interactively
+      const globalPath = getConfigFilePath(h.cwd, "global");
+      await h.rolesCmd.handler(
+        "add",
+        h.makeCtx({
+          selectQueue: [
+            `全局 (${globalPath})`,
+            "inherit（跟随当前主会话模型）",
+            "high",
+            "只读 (writable: false)",
+            "可并行多开 (singleton: false)",
+            "split",
+            "只读工具集 (read, grep, find, ls, bash)",
+          ],
+          inputQueue: ["researcher", "深度调研", "research", "15"],
+        }),
+      );
+      const afterAdd = loadHarnessConfig(h.cwd);
+      assert.ok(afterAdd.roles.researcher);
+      assert.equal(afterAdd.roles.researcher.tier, "inherit");
+      assert.equal(afterAdd.roles.researcher.thinking, "high");
+      assert.equal(afterAdd.roles.researcher.maxTurnsHint, 15);
+      assert.equal(afterAdd.roles.researcher.terminal, "research");
+
+      // edit custom role (change maxTurnsHint to empty/null and save)
+      await h.rolesCmd.handler(
+        "edit researcher",
+        h.makeCtx({
+          selectQueue: [
+            `全局 (${globalPath})`,
+            "轮次预算 (maxTurnsHint): 15",
+            "保存并写入配置",
+          ],
+          inputQueue: [""],
+        }),
+      );
+      const afterEdit = loadHarnessConfig(h.cwd).roles.researcher;
+      assert.equal(afterEdit.maxTurnsHint, undefined);
+      assert.equal(readRawHarnessFile(globalPath).roles?.researcher?.maxTurnsHint, null);
+      assert.equal(afterEdit.tier, "inherit");
+      assert.equal(afterEdit.thinking, "high");
+      assert.equal(afterEdit.terminal, "research");
+      assert.equal(afterEdit.placement, "split");
+      assert.equal(afterEdit.writable, false);
+      assert.equal(afterEdit.singleton, false);
+      assert.equal(afterEdit.description, "深度调研");
+      assert.deepEqual(afterEdit.tools, ["read", "grep", "find", "ls", "bash"]);
+
+      // completions check
+      const firstToken = getRolesArgumentCompletions("re", h.cwd);
+      assert.deepEqual(
+        firstToken?.map((i) => i.value),
+        ["remove", "reset"],
+      );
+      const editComp = getRolesArgumentCompletions("edit res", h.cwd);
+      assert.deepEqual(editComp, [{ value: "edit researcher", label: "researcher" }]);
+      const resetComp = getRolesArgumentCompletions("reset res", h.cwd);
+      assert.deepEqual(resetComp, [{ value: "reset researcher", label: "researcher" }]);
+      const initComp = getRolesArgumentCompletions("init p", h.cwd);
+      assert.deepEqual(initComp, [{ value: "init project", label: "project" }]);
+
+      // remove custom role
+      await h.rolesCmd.handler(
+        "remove researcher",
+        h.makeCtx({
+          selectQueue: [`全局 (${globalPath})`],
+          confirmQueue: [true],
+        }),
+      );
+      assert.equal(loadHarnessConfig(h.cwd).roles.researcher, undefined);
+
+      // remove builtin role masks it, then reset restores it
+      await h.rolesCmd.handler(
+        "remove scout",
+        h.makeCtx({
+          selectQueue: [`全局 (${globalPath})`],
+          confirmQueue: [true],
+        }),
+      );
+      assert.deepEqual(loadHarnessConfigWithSources(h.cwd).disabledBuiltinRoles, ["scout"]);
+      await h.rolesCmd.handler("", h.makeCtx());
+      assert.match(h.notifications.at(-1)!.msg, /已屏蔽内置角色: scout/);
+
+      await h.rolesCmd.handler("reset scout", h.makeCtx());
+      assert.ok(loadHarnessConfig(h.cwd).roles.scout);
+
+      // tiers: add a tier via scopedModels, then delete it
+      await h.rolesCmd.handler(
+        "tiers",
+        h.makeCtx({
+          scopedModels: [{ model: { provider: "anthropic", id: "claude-sonnet-4-6" } }],
+          availableModels: [
+            { provider: "anthropic", id: "claude-sonnet-4-6" },
+            { provider: "google", id: "gemini-2.5-flash" },
+          ],
+          selectQueue: [
+            "新增 / 修改档位",
+            "plan",
+            "anthropic/claude-sonnet-4-6",
+            "medium",
+            `全局 (${globalPath})`,
+            "删除档位",
+            "plan",
+            `全局 (${globalPath})`,
+            "退出",
+          ],
+          confirmQueue: [true],
+        }),
+      );
+      assert.equal(loadHarnessConfig(h.cwd).tiers.plan, undefined);
+
+      // init project using show-all toggle + skip + copy builtin
+      const projectPath = getConfigFilePath(h.cwd, "project");
+      await h.rolesCmd.handler(
+        "init project",
+        h.makeCtx({
+          scopedModels: [{ model: { provider: "google", id: "gemini-2.5-pro" } }],
+          availableModels: [
+            { provider: "google", id: "gemini-2.5-pro" },
+            { provider: "google", id: "gemini-2.5-flash" },
+          ],
+          selectQueue: [
+            "跳过（未配置时继承主会话模型）", // deep
+            "google/gemini-2.5-pro", // plan
+            "medium",
+            "显示全部可用模型", // fast
+            "google/gemini-2.5-flash",
+            "low",
+            "跳过（未配置时继承主会话模型）", // lite
+            "将内置角色拷贝到配置以便自定义",
+          ],
+        }),
+      );
+      const projRaw = readRawHarnessFile(projectPath);
+      assert.deepEqual(projRaw.tiers?.plan, {
+        provider: "google",
+        model: "gemini-2.5-pro",
+        thinking: "medium",
+      });
+      assert.deepEqual(projRaw.tiers?.fast, {
+        provider: "google",
+        model: "gemini-2.5-flash",
+        thinking: "low",
+      });
+      assert.equal(projRaw.tiers?.deep, undefined);
+      assert.ok(projRaw.roles?.implementer);
+      assert.ok(projRaw.roles?.scout);
+      assert.ok(projRaw.roles?.reviewer);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("preserves fields across sequential /roles edit calls, supports prompt editing, guards nonexistent remove, and blocks env tier delete", async () => {
+    const h = setupRolesHarness();
+    const prevEnvTier = process.env.PI_HARNESS_TIER_TURBO;
+    try {
+      const globalPath = getConfigFilePath(h.cwd, "global");
+
+      // Sequential edits on builtin role scout preserve both changes
+      await h.rolesCmd.handler(
+        "edit scout",
+        h.makeCtx({
+          selectQueue: [
+            `全局 (${globalPath})`,
+            "轮次预算 (maxTurnsHint): 12",
+            "保存并写入配置",
+          ],
+          inputQueue: ["24"],
+        }),
+      );
+      await h.rolesCmd.handler(
+        "edit scout",
+        h.makeCtx({
+          selectQueue: [
+            `全局 (${globalPath})`,
+            "提示词文件 (prompt): (无)",
+            "保存并写入配置",
+          ],
+          inputQueue: ["prompts/scout.md"],
+        }),
+      );
+      const scoutRawAfterSet = readRawHarnessFile(globalPath).roles?.scout;
+      assert.equal(scoutRawAfterSet?.maxTurnsHint, 24);
+      assert.equal(scoutRawAfterSet?.prompt, "prompts/scout.md");
+      assert.equal(loadHarnessConfig(h.cwd).roles.scout.maxTurnsHint, 24);
+      assert.equal(loadHarnessConfig(h.cwd).roles.scout.prompt, "prompts/scout.md");
+
+      // Clearing prompt writes explicit null while retaining maxTurnsHint
+      await h.rolesCmd.handler(
+        "edit scout",
+        h.makeCtx({
+          selectQueue: [
+            `全局 (${globalPath})`,
+            "提示词文件 (prompt): prompts/scout.md",
+            "保存并写入配置",
+          ],
+          inputQueue: [""],
+        }),
+      );
+      const scoutRawAfterClear = readRawHarnessFile(globalPath).roles?.scout;
+      assert.equal(scoutRawAfterClear?.maxTurnsHint, 24);
+      assert.equal(scoutRawAfterClear?.prompt, null);
+      assert.equal(loadHarnessConfig(h.cwd).roles.scout.prompt, undefined);
+
+      // /roles remove nonexistent should NOT prompt pickScope or confirm
+      let selectCalls = 0;
+      let confirmCalls = 0;
+      await h.rolesCmd.handler("remove nonexistent", {
+        cwd: h.cwd,
+        hasUI: true,
+        model: { provider: "google", id: "gemini-2.5-pro" },
+        scopedModels: [],
+        modelRegistry: { getAvailable: () => [] },
+        ui: {
+          setStatus: () => {},
+          notify: (msg: string, level = "info") => h.notifications.push({ msg, level }),
+          select: async () => {
+            selectCalls += 1;
+            return undefined;
+          },
+          input: async () => undefined,
+          confirm: async () => {
+            confirmCalls += 1;
+            return true;
+          },
+        },
+      });
+      assert.equal(selectCalls, 0);
+      assert.equal(confirmCalls, 0);
+      assert.match(h.notifications.at(-1)!.msg, /未找到角色 "nonexistent"/);
+
+      // /roles tiers deleting an env-sourced tier warns clearly without prompting scope/confirm
+      process.env.PI_HARNESS_TIER_TURBO = "openai/gpt-5:low";
+      let envTierConfirmCalls = 0;
+      const tierSelects = ["删除档位", "turbo", "退出"];
+      await h.rolesCmd.handler("tiers", {
+        cwd: h.cwd,
+        hasUI: true,
+        model: { provider: "google", id: "gemini-2.5-pro" },
+        scopedModels: [],
+        modelRegistry: { getAvailable: () => [] },
+        ui: {
+          setStatus: () => {},
+          notify: (msg: string, level = "info") => h.notifications.push({ msg, level }),
+          select: async () => tierSelects.shift(),
+          input: async () => undefined,
+          confirm: async () => {
+            envTierConfirmCalls += 1;
+            return true;
+          },
+        },
+      });
+      assert.equal(envTierConfirmCalls, 0);
+      const envWarn = h.notifications.find((n) => n.msg.includes("PI_HARNESS_TIER_TURBO"));
+      assert.ok(envWarn, "expected env var warning notification");
+      assert.equal(envWarn.level, "warning");
+      assert.doesNotMatch(envWarn.msg, /已移除/);
+      assert.equal(readRawHarnessFile(globalPath).tiers?.turbo, undefined);
+    } finally {
+      if (prevEnvTier === undefined) delete process.env.PI_HARNESS_TIER_TURBO;
+      else process.env.PI_HARNESS_TIER_TURBO = prevEnvTier;
+      h.cleanup();
     }
   });
 });

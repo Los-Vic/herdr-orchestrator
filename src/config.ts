@@ -29,7 +29,7 @@ export interface CommandModeSpec {
 
 export interface RoleSpec {
   description?: string;
-  tier: string;
+  tier?: string;
   thinking?: ThinkingLevel;
   terminal: string;
   placement: PlacementMode;
@@ -41,6 +41,96 @@ export interface RoleSpec {
   waitTimeout?: number;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
+}
+
+export const BUILTIN_ROLES: Readonly<Record<string, RoleSpec>> = Object.freeze({
+  implementer: {
+    description: "可写实现角色（按确定性施工单修改代码与配置）",
+    tier: "fast",
+    terminal: "impl",
+    placement: "split",
+    writable: true,
+    singleton: true,
+  },
+  scout: {
+    description: "只读侦察角色（检索文档、代码与调用链）",
+    tier: "lite",
+    terminal: "scout",
+    placement: "split",
+    writable: false,
+    singleton: false,
+    maxTurnsHint: 12,
+    tools: ["read", "grep", "find", "ls", "bash"],
+  },
+  reviewer: {
+    description: "独立只读审查角色（基于 diff 与契约进行代码审查）",
+    tier: "plan",
+    thinking: "medium",
+    terminal: "review",
+    placement: "split",
+    writable: false,
+    singleton: true,
+    maxTurnsHint: 12,
+    tools: ["read", "grep", "find", "ls", "bash"],
+  },
+});
+
+export type ConfigScope = "global" | "project";
+export type RoleSource = "builtin" | "global" | "project";
+export type TierSource = "global" | "project" | "env";
+
+export interface HarnessConfigWithSources {
+  config: HarnessConfig;
+  roleSources: Record<string, RoleSource>;
+  disabledBuiltinRoles: string[];
+  tierSources: Record<string, TierSource>;
+  globalFile: string;
+  projectFile: string;
+  hasGlobalFile: boolean;
+  hasProjectFile: boolean;
+}
+
+export interface ParentModelRef {
+  provider: string;
+  id: string;
+}
+
+export interface ResolvedRoleModel {
+  provider: string;
+  model: string;
+  thinking: ThinkingLevel;
+  tierId: string;
+  inherited: boolean;
+  fallbackFromTier?: string;
+}
+
+export const ROLE_ID_RE = /^[a-z0-9_-]{1,32}$/;
+
+export function isValidRoleId(raw: string): boolean {
+  return ROLE_ID_RE.test(raw.trim().toLowerCase());
+}
+
+export function sanitizeRoleId(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  if (!ROLE_ID_RE.test(cleaned)) {
+    throw new Error(`非法角色 ID "${raw}"：须为 1-32 位小写字母、数字、连字符或下划线。`);
+  }
+  return cleaned;
+}
+
+export function cloneRoleSpec(spec: RoleSpec): RoleSpec {
+  return {
+    ...spec,
+    tools: spec.tools ? [...spec.tools] : undefined,
+  };
+}
+
+export function cloneBuiltinRoles(): Record<string, RoleSpec> {
+  const out: Record<string, RoleSpec> = {};
+  for (const [id, spec] of Object.entries(BUILTIN_ROLES)) {
+    out[id] = cloneRoleSpec(spec);
+  }
+  return out;
 }
 
 export interface LayoutConfig {
@@ -60,9 +150,23 @@ export interface HarnessConfig {
   roles: Record<string, RoleSpec>;
 }
 
-type PartialRoleSpec = Partial<RoleSpec>;
+export interface PartialRoleSpec {
+  description?: string | null;
+  tier?: string | null;
+  thinking?: ThinkingLevel | "inherit" | null;
+  terminal?: string;
+  placement?: PlacementMode;
+  writable?: boolean;
+  singleton?: boolean;
+  tools?: string[] | null;
+  prompt?: string | null;
+  maxTurnsHint?: number | null;
+  waitTimeout?: number | null;
+  allowGitCommit?: boolean;
+  allowNestedDispatch?: boolean;
+}
 
-interface RawHarnessFile {
+export interface RawHarnessFile {
   commands?: Record<string, string | CommandModeSpec | null>;
   layout?: Partial<LayoutConfig>;
   tiers?: Record<string, Partial<TierSpec> | null>;
@@ -71,6 +175,22 @@ interface RawHarnessFile {
 
 export function getAgentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+}
+
+export function getConfigFilePath(cwd: string, scope: ConfigScope): string {
+  return scope === "global"
+    ? path.join(getAgentDir(), "harness.json")
+    : path.join(cwd, ".pi", "harness.json");
+}
+
+export function readRawHarnessFile(filePath: string): RawHarnessFile {
+  const parsed = readJsonIfExists(filePath);
+  return parsed ?? {};
+}
+
+export function writeRawHarnessFile(filePath: string, data: RawHarnessFile): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 }
 
 export function getTaskStorageDir(cwd: string, config: HarnessConfig): string {
@@ -185,34 +305,84 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         continue;
       }
       const prev = target.roles[roleId];
-      const tier = spec.tier ?? prev?.tier ?? "fast";
+      let tier: string | undefined;
+      if (spec.tier === null) {
+        tier = "inherit";
+      } else if (typeof spec.tier === "string") {
+        const trimmed = spec.tier.trim();
+        tier = !trimmed || trimmed === "inherit" ? "inherit" : trimmed;
+      } else {
+        tier = prev?.tier;
+      }
+
       const terminal = sanitizeTerminalName(spec.terminal ?? prev?.terminal ?? roleId);
       const placement: PlacementMode =
         spec.placement === "split" || spec.placement === "tab" || spec.placement === "bg"
           ? spec.placement
           : (prev?.placement ?? "split");
-      const thinking =
-        spec.thinking && VALID_THINKING.has(spec.thinking) ? spec.thinking : prev?.thinking;
 
-      const maxTurnsHint =
-        typeof spec.maxTurnsHint === "number" && Number.isFinite(spec.maxTurnsHint) && spec.maxTurnsHint >= 1
-          ? Math.floor(spec.maxTurnsHint)
-          : prev?.maxTurnsHint;
-      const waitTimeout =
-        typeof spec.waitTimeout === "number" && Number.isFinite(spec.waitTimeout) && spec.waitTimeout >= 10
-          ? Math.floor(spec.waitTimeout)
-          : prev?.waitTimeout;
+      let thinking: ThinkingLevel | undefined;
+      if (spec.thinking === null || spec.thinking === "inherit") {
+        thinking = undefined;
+      } else if (spec.thinking && VALID_THINKING.has(spec.thinking)) {
+        thinking = spec.thinking;
+      } else {
+        thinking = prev?.thinking;
+      }
+
+      let tools: string[] | undefined;
+      if (spec.tools === null) {
+        tools = undefined;
+      } else if (Array.isArray(spec.tools)) {
+        const cleaned = spec.tools
+          .filter((t): t is string => typeof t === "string")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        tools = cleaned.length > 0 ? cleaned : undefined;
+      } else {
+        tools = prev?.tools ? [...prev.tools] : undefined;
+      }
+
+      let maxTurnsHint: number | undefined;
+      if (spec.maxTurnsHint === null) {
+        maxTurnsHint = undefined;
+      } else if (
+        typeof spec.maxTurnsHint === "number" &&
+        Number.isFinite(spec.maxTurnsHint) &&
+        spec.maxTurnsHint >= 1
+      ) {
+        maxTurnsHint = Math.floor(spec.maxTurnsHint);
+      } else {
+        maxTurnsHint = prev?.maxTurnsHint;
+      }
+
+      let waitTimeout: number | undefined;
+      if (spec.waitTimeout === null) {
+        waitTimeout = undefined;
+      } else if (
+        typeof spec.waitTimeout === "number" &&
+        Number.isFinite(spec.waitTimeout) &&
+        spec.waitTimeout >= 10
+      ) {
+        waitTimeout = Math.floor(spec.waitTimeout);
+      } else {
+        waitTimeout = prev?.waitTimeout;
+      }
+
+      const description =
+        spec.description === null ? undefined : (spec.description ?? prev?.description);
+      const prompt = spec.prompt === null ? undefined : (spec.prompt ?? prev?.prompt);
 
       target.roles[roleId] = {
-        description: spec.description ?? prev?.description,
+        description,
         tier,
         thinking,
         terminal,
         placement,
         writable: spec.writable ?? prev?.writable ?? false,
         singleton: spec.singleton ?? prev?.singleton ?? true,
-        tools: spec.tools ?? prev?.tools,
-        prompt: spec.prompt ?? prev?.prompt,
+        tools,
+        prompt,
         maxTurnsHint,
         waitTimeout,
         allowGitCommit: spec.allowGitCommit ?? prev?.allowGitCommit ?? false,
@@ -222,8 +392,9 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
   }
 }
 
-function applyEnvTierOverrides(target: HarnessConfig): void {
+function applyEnvTierOverrides(target: HarnessConfig): string[] {
   const prefix = "PI_HARNESS_TIER_";
+  const applied: string[] = [];
   for (const [envKey, envVal] of Object.entries(process.env)) {
     if (!envKey.startsWith(prefix) || !envVal?.trim()) continue;
     const tierName = envKey.slice(prefix.length).toLowerCase();
@@ -246,12 +417,14 @@ function applyEnvTierOverrides(target: HarnessConfig): void {
     }
     if (provider && model) {
       target.tiers[tierName] = { provider, model, thinking };
+      applied.push(tierName);
     }
   }
+  return applied;
 }
 
-export function loadHarnessConfig(cwd: string): HarnessConfig {
-  const config: HarnessConfig = {
+function createBaseConfig(): HarnessConfig {
+  return {
     commands: {
       plan: { tier: "plan", description: "切换至规划/审查档位" },
       deep: { tier: "deep", description: "切换至深度推理档位" },
@@ -266,18 +439,254 @@ export function loadHarnessConfig(cwd: string): HarnessConfig {
       notifyParent: false,
     },
     tiers: {},
-    roles: {},
+    roles: cloneBuiltinRoles(),
   };
+}
 
-  const globalFile = path.join(getAgentDir(), "harness.json");
-  const projectFile = path.join(cwd, ".pi", "harness.json");
+function recordLayerSources(
+  layer: RawHarnessFile,
+  scope: "global" | "project",
+  config: HarnessConfig,
+  roleSources: Record<string, RoleSource>,
+  tierSources: Record<string, TierSource>,
+): void {
+  if (layer.tiers) {
+    for (const [tierName, spec] of Object.entries(layer.tiers)) {
+      if (spec === null) {
+        delete tierSources[tierName];
+      } else if (config.tiers[tierName]) {
+        tierSources[tierName] = scope;
+      }
+    }
+  }
+  if (layer.roles) {
+    for (const [roleId, spec] of Object.entries(layer.roles)) {
+      if (spec === null) {
+        delete roleSources[roleId];
+      } else if (config.roles[roleId]) {
+        roleSources[roleId] = scope;
+      }
+    }
+  }
+}
 
+export function loadHarnessConfigWithSources(cwd: string): HarnessConfigWithSources {
+  const config = createBaseConfig();
+  const roleSources: Record<string, RoleSource> = {};
+  for (const roleId of Object.keys(BUILTIN_ROLES)) {
+    roleSources[roleId] = "builtin";
+  }
+  const tierSources: Record<string, TierSource> = {};
+
+  const globalFile = getConfigFilePath(cwd, "global");
+  const projectFile = getConfigFilePath(cwd, "project");
   const globalRaw = readJsonIfExists(globalFile);
-  if (globalRaw) applyRawLayer(config, globalRaw);
-
   const projectRaw = readJsonIfExists(projectFile);
-  if (projectRaw) applyRawLayer(config, projectRaw);
 
-  applyEnvTierOverrides(config);
-  return config;
+  if (globalRaw) {
+    applyRawLayer(config, globalRaw);
+    recordLayerSources(globalRaw, "global", config, roleSources, tierSources);
+  }
+
+  if (projectRaw) {
+    applyRawLayer(config, projectRaw);
+    recordLayerSources(projectRaw, "project", config, roleSources, tierSources);
+  }
+
+  for (const tierName of applyEnvTierOverrides(config)) {
+    tierSources[tierName] = "env";
+  }
+
+  const disabledBuiltinRoles = Object.keys(BUILTIN_ROLES).filter((id) => !(id in config.roles));
+
+  return {
+    config,
+    roleSources,
+    disabledBuiltinRoles,
+    tierSources,
+    globalFile,
+    projectFile,
+    hasGlobalFile: globalRaw !== null,
+    hasProjectFile: projectRaw !== null,
+  };
+}
+
+export function loadHarnessConfig(cwd: string): HarnessConfig {
+  return loadHarnessConfigWithSources(cwd).config;
+}
+
+export function resolveRoleModel(
+  roleId: string,
+  roleSpec: RoleSpec,
+  config: HarnessConfig,
+  parentModel?: ParentModelRef,
+  parentThinking?: ThinkingLevel,
+): ResolvedRoleModel {
+  const resolveFallbackThinking = (): ThinkingLevel =>
+    roleSpec.thinking ??
+    (parentThinking && VALID_THINKING.has(parentThinking) ? parentThinking : "medium");
+
+  if (!roleSpec.tier || roleSpec.tier === "inherit") {
+    if (parentModel?.provider && parentModel?.id) {
+      return {
+        provider: parentModel.provider,
+        model: parentModel.id,
+        thinking: resolveFallbackThinking(),
+        tierId: "inherit",
+        inherited: true,
+      };
+    }
+    throw new Error(
+      `角色 "${roleId}" 配置为继承主会话模型，但当前会话未激活任何模型；请先选择模型或使用 /roles tiers 配置档位。`,
+    );
+  }
+
+  const tier = config.tiers[roleSpec.tier];
+  if (tier) {
+    return {
+      provider: tier.provider,
+      model: tier.model,
+      thinking: roleSpec.thinking ?? tier.thinking,
+      tierId: roleSpec.tier,
+      inherited: false,
+    };
+  }
+
+  if (parentModel?.provider && parentModel?.id) {
+    const resolved: ResolvedRoleModel = {
+      provider: parentModel.provider,
+      model: parentModel.id,
+      thinking: resolveFallbackThinking(),
+      tierId: "inherit",
+      inherited: true,
+    };
+    if (Object.keys(config.tiers).length > 0) {
+      resolved.fallbackFromTier = roleSpec.tier;
+    }
+    return resolved;
+  }
+
+  throw new Error(
+    `角色 "${roleId}" 绑定的档位 "${roleSpec.tier}" 未定义，且当前会话无可用模型可继承；请使用 /roles init 或编辑 ~/.pi/agent/harness.json 配置档位。`,
+  );
+}
+
+export function saveRoleToConfig(
+  cwd: string,
+  scope: ConfigScope,
+  roleId: string,
+  spec: PartialRoleSpec,
+): string {
+  const id = sanitizeRoleId(roleId);
+  const filePath = getConfigFilePath(cwd, scope);
+  const raw = readRawHarnessFile(filePath);
+  const cleanedSpec: PartialRoleSpec = {};
+  for (const [key, value] of Object.entries(spec)) {
+    if (value !== undefined) {
+      (cleanedSpec as Record<string, unknown>)[key] = value;
+    }
+  }
+  const prev =
+    raw.roles && Object.prototype.hasOwnProperty.call(raw.roles, id) ? raw.roles[id] : undefined;
+  const next: PartialRoleSpec =
+    prev && typeof prev === "object" && !Array.isArray(prev)
+      ? { ...prev, ...cleanedSpec }
+      : cleanedSpec;
+  raw.roles = { ...(raw.roles ?? {}), [id]: next };
+  writeRawHarnessFile(filePath, raw);
+  return filePath;
+}
+
+export function removeRoleFromConfig(
+  cwd: string,
+  scope: ConfigScope,
+  roleId: string,
+): { filePath: string; action: "deleted" | "masked" | "noop" } {
+  const id = roleId.trim();
+  const filePath = getConfigFilePath(cwd, scope);
+  const raw = readRawHarnessFile(filePath);
+
+  const baseConfig = createBaseConfig();
+  if (scope === "project") {
+    const globalRaw = readJsonIfExists(getConfigFilePath(cwd, "global"));
+    if (globalRaw) applyRawLayer(baseConfig, globalRaw);
+  }
+  const hasLower = Object.prototype.hasOwnProperty.call(baseConfig.roles, id);
+
+  if (hasLower) {
+    raw.roles = { ...(raw.roles ?? {}), [id]: null };
+    writeRawHarnessFile(filePath, raw);
+    return { filePath, action: "masked" };
+  }
+
+  if (raw.roles && Object.prototype.hasOwnProperty.call(raw.roles, id)) {
+    delete raw.roles[id];
+    if (Object.keys(raw.roles).length === 0) {
+      delete raw.roles;
+    }
+    writeRawHarnessFile(filePath, raw);
+    return { filePath, action: "deleted" };
+  }
+
+  return { filePath, action: "noop" };
+}
+
+export function restoreRoleInConfig(
+  cwd: string,
+  scope: ConfigScope,
+  roleId: string,
+): { filePath: string; restored: boolean } {
+  const id = roleId.trim();
+  const filePath = getConfigFilePath(cwd, scope);
+  const raw = readRawHarnessFile(filePath);
+
+  if (raw.roles && Object.prototype.hasOwnProperty.call(raw.roles, id)) {
+    delete raw.roles[id];
+    if (Object.keys(raw.roles).length === 0) {
+      delete raw.roles;
+    }
+    writeRawHarnessFile(filePath, raw);
+    return { filePath, restored: true };
+  }
+
+  return { filePath, restored: false };
+}
+
+export function saveTierToConfig(
+  cwd: string,
+  scope: ConfigScope,
+  tierName: string,
+  spec: TierSpec | null,
+): string {
+  const name = tierName.trim().toLowerCase();
+  if (!name) {
+    throw new Error("档位名称不能为空。");
+  }
+  const filePath = getConfigFilePath(cwd, scope);
+  const raw = readRawHarnessFile(filePath);
+
+  if (spec === null) {
+    let hasLower = false;
+    if (scope === "project") {
+      const baseConfig = createBaseConfig();
+      const globalRaw = readJsonIfExists(getConfigFilePath(cwd, "global"));
+      if (globalRaw) applyRawLayer(baseConfig, globalRaw);
+      hasLower = Object.prototype.hasOwnProperty.call(baseConfig.tiers, name);
+    }
+    if (hasLower) {
+      raw.tiers = { ...(raw.tiers ?? {}), [name]: null };
+      writeRawHarnessFile(filePath, raw);
+    } else if (raw.tiers && Object.prototype.hasOwnProperty.call(raw.tiers, name)) {
+      delete raw.tiers[name];
+      if (Object.keys(raw.tiers).length === 0) {
+        delete raw.tiers;
+      }
+      writeRawHarnessFile(filePath, raw);
+    }
+    return filePath;
+  }
+
+  raw.tiers = { ...(raw.tiers ?? {}), [name]: spec };
+  writeRawHarnessFile(filePath, raw);
+  return filePath;
 }

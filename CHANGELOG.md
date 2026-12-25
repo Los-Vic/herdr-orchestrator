@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-25
+
+- Added built-in default roles (`BUILTIN_ROLES`: `implementer`, `scout`, `reviewer`) so `herdr_dispatch` works out of the box without requiring a manual `harness.json`.
+- Added model tier inheritance via `resolveRoleModel`: roles without a `tier`, with `tier: "inherit"`, or referencing an undefined tier automatically fall back to the parent session's active model (`ctx.model`) and thinking level (`pi.getThinkingLevel()` / `ctx.thinkingLevel`), reporting `tierFallbackWarning` when `tiers` is non-empty and a referenced tier is missing.
+- Extended `applyRawLayer` to support clearing/resetting inherited optional role fields with `null` (and `""` / `"inherit"` for `tier`, `"inherit"` for `thinking`, `[]` for `tools`) and added `loadHarnessConfigWithSources` plus config persistence helpers (`saveRoleToConfig`, `removeRoleFromConfig`, `restoreRoleInConfig`, `saveTierToConfig`, `getConfigFilePath`, `readRawHarnessFile`, `writeRawHarnessFile`, `sanitizeRoleId`).
+- Added interactive `/roles` command (`src/roles-command.ts`) with argument autocompletion supporting `list`, `show`, `add`, `edit` (looping field menu), `remove`, `reset`, `tiers` (model picker backed by `ctx.scopedModels` / `ctx.modelRegistry.getAvailable()`), and `init [global|project]`.
+- Updated `herdr_dispatch` descriptions, `bootConfig` fallback, `README.md`, and expanded unit tests in `test/orchestrator.test.ts`.
+
 ## [0.3.0] - 2026-12-25
 
 - Added native parallel batch dispatch & synchronous convergence via `herdr_dispatch({ workers: [...], wait: true })`, with auto-numbering for non-singleton unnamed workers (e.g. `scout-1`, `scout-2`), pre-flight duplicate/working conflict checks, concurrent launch/send via `Promise.all`, and out-of-order `hc send` message convergence.

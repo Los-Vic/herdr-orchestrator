@@ -4,7 +4,7 @@
 
 ## 功能概览
 
-- **`herdr_dispatch` 工具**：按 `harness.json` 中定义的角色启动或复用子 Agent 终端，自动完成模型/thinking/工具权限注入；支持单任务 `wait: true` 同步等待，以及 `workers` 数组一次并行派发并默认同步汇聚等待。
+- **`herdr_dispatch` 工具**：内置 `implementer`、`scout`、`reviewer` 三个开箱即用预设角色（无需手动创建 `harness.json` 即可启动），未配置对应 `tiers` 或设为 `"inherit"` 时自动继承主会话模型与 thinking；支持单任务 `wait: true` 同步等待，以及 `workers` 数组一次并行派发并默认同步汇聚等待。
 - **Master-Stack 分屏布局**：自动将子终端排布到右侧分屏栈（超出 `maxStackPanes` 时优先回收空闲只读窗格，否则回落到新 Tab），并支持任务完成后自动清理（`autoCloseOnDone`）。
 - **长任务落盘**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时，自动写入 Markdown 任务单并指示子 Agent 读取执行，避免终端输入截断。
 - **轮次预算提示**：角色配置 `maxTurnsHint` 时，自动向任务文本注入聚焦收口提示（任务已含预算提示时自动去重）。
@@ -13,6 +13,7 @@
   - 子角色默认拦截 `git commit/push/merge/rebase/reset/...` 与嵌套派生子终端
   - 主会话**单写者防撞锁**：当可写子终端正在工作时，拦截主会话对工作区文件的并发修改
 - **快捷斜杠命令**：
+  - `/roles [list | show <id> | add [id] | edit [id] | remove [id] | reset [id] | tiers | init [global|project]]`：交互式查看、增删改、恢复内置角色、管理模型档位（`tiers`）与一键初始化 `harness.json`
   - 动态模型档位切换（默认 `/plan`、`/deep`、`/exec`，可在末尾追加 thinking 等级如 `/plan high`）
   - `/workers [status | clean [all] | kill <name|all>]`：查看、清理或终止子终端
   - `/focus [name]`：将 Herdr 窗口焦点切换到指定子终端
@@ -33,7 +34,7 @@
 pi install git:github.com/Los-Vic/herdr-orchestrator
 
 # 锁定到指定版本 tag
-pi install git:github.com/Los-Vic/herdr-orchestrator@v0.3.0
+pi install git:github.com/Los-Vic/herdr-orchestrator@v0.4.0
 ```
 
 临时试用（不写入配置）：
@@ -52,7 +53,30 @@ pi install /path/to/herdr-orchestrator
 
 ## 配置
 
-将仓库中的 `harness.example.json` 复制到 `~/.pi/agent/harness.json`（全局配置），并按本机 `pi --list-models` 输出调整 `tiers` 中的 `provider` 和 `model`：
+**开箱即用，零配置可用**：包内已预置 3 个正交默认角色（与 `harness.example.json` 一致）：
+
+| 角色 | 权限 | 并发 | 默认终端名 | 默认档位 | 说明 |
+|---|---|---|---|---|---|
+| `implementer` | 可写 | 单例 | `impl` | `fast` | 按确定性施工单修改代码与配置 |
+| `scout` | 只读 | 可并行 | `scout` | `lite` | 检索文档、代码与调用链（`maxTurnsHint: 12`、只读工具集） |
+| `reviewer` | 只读 | 单例 | `review` | `plan` (`thinking: medium`) | 独立代码审查（`maxTurnsHint: 12`、只读工具集） |
+
+当未配置 `tiers`、角色省略 `tier` 或设为 `"inherit"` 时，子 Agent 会自动继承当前父会话激活的模型与 thinking 等级。若已配置部分 `tiers` 但某角色引用的档位缺失，也会自动回退到父会话模型并在结果中附带 `tierFallbackWarning`。
+
+### 使用 `/roles` 交互式管理（推荐）
+
+无需手写 JSON，直接在 Pi 内执行：
+
+- `/roles` / `/roles list`：列出所有生效角色、来源（`builtin` / `global` / `project`）、解析后的模型与权限
+- `/roles show [id]`：查看单个角色完整字段
+- `/roles add [id]`：交互式向导创建自定义角色
+- `/roles edit [id]`：循环菜单按字段增量修改并写入配置
+- `/roles remove [id]`：删除自定义角色，或以 `null` 屏蔽内置/上层角色
+- `/roles reset [id]`：清除覆盖/屏蔽并恢复默认
+- `/roles tiers`：从当前 Pi 可用模型列表管理 `tiers` 档位
+- `/roles init [global|project]`：一键交互式初始化 `harness.json`
+
+也可将仓库中的 `harness.example.json` 复制到 `~/.pi/agent/harness.json` 手动配置：
 
 ```bash
 cp harness.example.json ~/.pi/agent/harness.json
@@ -60,9 +84,10 @@ cp harness.example.json ~/.pi/agent/harness.json
 
 ### 配置分层与优先级（后者覆盖前者）
 
-1. 全局配置：`~/.pi/agent/harness.json`（或 `$PI_CODING_AGENT_DIR/harness.json`）
-2. 项目配置：`<cwd>/.pi/harness.json`（任意键设为 `null` 可删除上层定义）
-3. 环境变量覆盖：`PI_HARNESS_TIER_<TIER_NAME>=<provider>/<model>[:<thinking>]`
+1. 内置预设：`BUILTIN_ROLES`（`implementer` / `scout` / `reviewer`）
+2. 全局配置：`~/.pi/agent/harness.json`（或 `$PI_CODING_AGENT_DIR/harness.json`）
+3. 项目配置：`<cwd>/.pi/harness.json`（角色设为 `null` 可屏蔽内置/上层角色；可选字段如 `tools`、`thinking`、`maxTurnsHint`、`waitTimeout`、`description`、`prompt` 设为 `null` 可清空继承值，`tier` 设为 `null` / `""` / `"inherit"` 可切回继承父会话模型）
+4. 环境变量覆盖：`PI_HARNESS_TIER_<TIER_NAME>=<provider>/<model>[:<thinking>]`
    - 例如：`PI_HARNESS_TIER_FAST=google/gemini-2.5-flash:low`
 
 ### 单任务同步 / 并行批量汇聚最佳实践
@@ -83,7 +108,7 @@ cp harness.example.json ~/.pi/agent/harness.json
 | `layout.autoCloseOnDone` | 子终端完成任务后是否自动关闭窗格并清理（默认 `true`） |
 | `layout.taskDir` | 自定义任务单目录（默认存放于 `~/.pi/agent/herdr-tasks/<workspace-hash>`） |
 | `tiers.<id>` | 模型档位：`provider`、`model`、`thinking`（`off\|minimal\|low\|medium\|high\|xhigh\|max`） |
-| `roles.<id>` | 子 Agent 角色：`tier`、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`maxTurnsHint`、`waitTimeout`、`allowGitCommit`、`allowNestedDispatch` |
+| `roles.<id>` | 子 Agent 角色：`tier`（可选或 `"inherit"` 表示继承主会话模型）、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`maxTurnsHint`、`waitTimeout`、`allowGitCommit`、`allowNestedDispatch` |
 
 ## 更新与卸载
 
@@ -106,7 +131,8 @@ herdr-orchestrator/
 ├── LICENSE
 └── src/
     ├── index.ts          # 扩展入口：工具、命令与生命周期钩子
-    ├── config.ts         # harness.json 分层加载与环境变量覆盖
+    ├── config.ts         # BUILTIN_ROLES、四层配置加载、模型继承解析与持久化
+    ├── roles-command.ts  # /roles 交互式角色与档位管理命令
     ├── guards.ts         # 子角色权限护栏与主会话单写者防撞锁
     └── herdr-cli.ts      # hc / herdr-app CLI 封装与分屏布局控制
 ```
