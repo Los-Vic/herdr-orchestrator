@@ -17,6 +17,7 @@ import {
   focusTerminalPane,
   getTabPaneContext,
   getTerminal,
+  getWindowFocusStatus,
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
@@ -1091,10 +1092,14 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           return;
         }
 
+        const focusStatus = await getWindowFocusStatus(pi);
+        const closedPaneIds = new Set<string>();
         for (const c of candidates) {
-          await closeWorkerTerminal(pi, c, tabCtx?.allPaneByTerminal.get(c.address));
+          const paneId = tabCtx?.allPaneByTerminal.get(c.address);
+          if (paneId) closedPaneIds.add(paneId);
+          await closeWorkerTerminal(pi, c, paneId);
         }
-        if (tabCtx) {
+        if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
             timeout: 2000,
           });
@@ -1122,10 +1127,14 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           return;
         }
 
+        const focusStatus = await getWindowFocusStatus(pi);
+        const closedPaneIds = new Set<string>();
         for (const c of targets) {
-          await closeWorkerTerminal(pi, c, tabCtx?.allPaneByTerminal.get(c.address));
+          const paneId = tabCtx?.allPaneByTerminal.get(c.address);
+          if (paneId) closedPaneIds.add(paneId);
+          await closeWorkerTerminal(pi, c, paneId);
         }
-        if (tabCtx) {
+        if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
             timeout: 2000,
           });

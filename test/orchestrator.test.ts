@@ -45,7 +45,13 @@ if (typeof module.registerHooks === "function") {
 
 const { loadHarnessConfig } = await import("../src/config.ts");
 const { stripShellDataPayloads } = await import("../src/guards.ts");
-const { listChildTerminals, readTerminalOutput } = await import("../src/herdr-cli.ts");
+const {
+  attachSplitLayout,
+  closeWorkerTerminal,
+  listChildTerminals,
+  readTerminalOutput,
+  reapFinishedWorkers,
+} = await import("../src/herdr-cli.ts");
 const { default: herdrOrchestrator, buildDispatchPayload } = await import("../src/index.ts");
 
 const tempDirs: string[] = [];
@@ -886,5 +892,516 @@ describe("stripShellDataPayloads", () => {
     assert.ok(!stripped.includes("commented out"));
     assert.ok(stripped.includes("$(git status"));
     assert.ok(stripped.includes("git log -n 1"));
+  });
+});
+
+describe("attachSplitLayout", () => {
+  function makeLayoutConfig(maxStackPanes = 3) {
+    return {
+      commands: {},
+      layout: {
+        maxStackPanes,
+        taskFileThreshold: 2500,
+        taskFileLineThreshold: 40,
+        defaultWaitTimeout: 600,
+        autoCloseOnDone: true,
+        notifyParent: false,
+      },
+      tiers: {},
+      roles: {},
+    };
+  }
+
+  function makeLsJson(
+    spaceId: string,
+    tabId: string,
+    terminals: Array<{ terminal: string; pane: string }>,
+  ): string {
+    return JSON.stringify({
+      spaces: [
+        {
+          id: spaceId,
+          active: true,
+          tabs: [
+            {
+              id: tabId,
+              active: true,
+              terminals,
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  it("adopts first split worker via hc label, strips machine prefix, and avoids pane.focus", async () => {
+    const calls: string[] = [];
+    let adopted = false;
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [{ terminal: "parent-1", pane: "p-parent" }];
+          if (adopted) terms.push({ terminal: "child-1", pane: "p-child-1" });
+          return { code: 0, stdout: makeLsJson("vps/sp1", "vps/tb1", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "vps/sp1", tab: "vps/tb1", focused_pane: "p-parent" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          adopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const layout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(),
+      "parent-1",
+      "child-1",
+      "split",
+      false,
+    );
+    assert.equal(layout, "split:right");
+    assert.ok(calls.includes("hc label child-1 herdr.space=sp1 herdr.tab=tb1"));
+    assert.ok(!calls.some((c) => c.includes("pane.focus")));
+    assert.ok(!calls.some((c) => c.includes("terminal.keep")));
+  });
+
+  it("opens background tab via hc label with empty herdr.tab for placement=tab and stack-full fallback", async () => {
+    // placement=tab
+    const tabCalls: string[] = [];
+    let tabAdopted = false;
+    const tabMockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        tabCalls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [{ terminal: "parent-1", pane: "p-parent" }];
+          if (tabAdopted) terms.push({ terminal: "child-t", pane: "p-child-t" });
+          return { code: 0, stdout: makeLsJson("vps/sp2", "tb2", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "vps/sp2", tab: "tb2", focused_pane: "p-parent" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          tabAdopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const tabLayout = await attachSplitLayout(
+      tabMockPi as never,
+      makeLayoutConfig(),
+      "parent-1",
+      "child-t",
+      "tab",
+      false,
+    );
+    assert.equal(tabLayout, "tab");
+    assert.ok(tabCalls.includes("hc label child-t herdr.space=sp2 herdr.tab="));
+    assert.ok(!tabCalls.some((c) => c.includes("pane.focus")));
+
+    // stack-full fallback (all existing sibling panes are writable + working so none can be reclaimed)
+    const fullCalls: string[] = [];
+    let fullAdopted = false;
+    const fullMockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        fullCalls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [
+            { terminal: "parent-1", pane: "p-parent" },
+            { terminal: "sib-1", pane: "p-sib-1" },
+          ];
+          if (fullAdopted) terms.push({ terminal: "child-full", pane: "p-child-full" });
+          return { code: 0, stdout: makeLsJson("sp3", "tb3", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp3", tab: "tb3", focused_pane: "p-parent" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "sib-1") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "sib-1",
+              state: "live",
+              status: "working",
+              labels: { "orchestrator.parent": "parent-1", writable: "true" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          fullAdopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const fullLayout = await attachSplitLayout(
+      fullMockPi as never,
+      makeLayoutConfig(1),
+      "parent-1",
+      "child-full",
+      "split",
+      false,
+    );
+    assert.equal(fullLayout, "tab(stack-full)");
+    assert.ok(fullCalls.includes("hc label child-full herdr.space=sp3 herdr.tab="));
+    assert.ok(!fullCalls.some((c) => c.includes("pane.focus")));
+  });
+
+  it("adopts second split worker without pane.focus when parent tab is inactive", async () => {
+    const calls: string[] = [];
+    let adopted = false;
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [
+            { terminal: "parent-1", pane: "p-parent" },
+            { terminal: "sib-1", pane: "p-sib-1" },
+          ];
+          if (adopted) terms.push({ terminal: "child-2", pane: "p-child-2" });
+          return { code: 0, stdout: makeLsJson("sp1", "tb1", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp-other", tab: "tb-other", focused_pane: "p-other" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          adopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const layout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(3),
+      "parent-1",
+      "child-2",
+      "split",
+      false,
+    );
+    assert.equal(layout, "split:adopt");
+    assert.ok(calls.includes("hc label child-2 herdr.space=sp1 herdr.tab=tb1"));
+    assert.ok(!calls.some((c) => c.includes("pane.focus")));
+    assert.ok(!calls.some((c) => c.includes("terminal.keep")));
+  });
+
+  it("stacks down in active parent tab and restores focus only after new pane appears in herdr-app ls", async () => {
+    const events: string[] = [];
+    let lsCallsAfterKeep = 0;
+    let keepCalled = false;
+
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [
+            { terminal: "parent-1", pane: "p-parent" },
+            { terminal: "sib-1", pane: "p-sib-1" },
+          ];
+          if (keepCalled) {
+            lsCallsAfterKeep += 1;
+            if (lsCallsAfterKeep >= 2) {
+              terms.push({ terminal: "child-2", pane: "p-child-2" });
+              events.push("ls:child-visible");
+            } else {
+              events.push("ls:pending");
+            }
+          } else {
+            events.push("ls:initial");
+          }
+          return { code: 0, stdout: makeLsJson("sp1", "tb1", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          events.push("status");
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp1", tab: "tb1", focused_pane: "p-parent" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "pane.focus") {
+          events.push(`focus:${args[3]}`);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "terminal.keep") {
+          keepCalled = true;
+          events.push(`keep:${args[5]}`);
+          return { code: 0, stdout: JSON.stringify({ pending: true }), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const layout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(3),
+      "parent-1",
+      "child-2",
+      "split",
+      false,
+    );
+    assert.equal(layout, "split:down");
+    const anchorFocusIdx = events.indexOf("focus:p-sib-1");
+    const keepIdx = events.indexOf("keep:down");
+    const pendingIdx = events.indexOf("ls:pending");
+    const visibleIdx = events.indexOf("ls:child-visible");
+    const restoreFocusIdx = events.indexOf("focus:p-parent");
+    assert.ok(anchorFocusIdx >= 0);
+    assert.ok(keepIdx > anchorFocusIdx);
+    assert.ok(pendingIdx > keepIdx);
+    assert.ok(visibleIdx > pendingIdx);
+    assert.ok(restoreFocusIdx > visibleIdx);
+  });
+
+  it("explicitly focuses child terminal when focusChild=true", async () => {
+    const calls: string[] = [];
+    let adopted = false;
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [{ terminal: "parent-1", pane: "p-parent" }];
+          if (adopted) terms.push({ terminal: "child-f", pane: "p-child-f" });
+          return { code: 0, stdout: makeLsJson("sp1", "tb1", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp-other", tab: "tb-other", focused_pane: "p-other" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          adopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "child-f") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ address: "child-f", state: "live" }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const layout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(),
+      "parent-1",
+      "child-f",
+      "split",
+      true,
+    );
+    assert.equal(layout, "split:right");
+    assert.ok(calls.includes("herdr-app do pane.focus --terminal child-f"));
+  });
+});
+
+describe("reapFinishedWorkers and closeWorkerTerminal", () => {
+  it("uses hc kill + hc rm for live terminals and pane.close + hc rm for exited zombie panes", async () => {
+    const liveCalls: string[] = [];
+    const liveMockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        liveCalls.push(`${cmd} ${args.join(" ")}`);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    await closeWorkerTerminal(
+      liveMockPi as never,
+      {
+        address: "c-live",
+        name: "live",
+        parent: "parent-1",
+        state: "live",
+        agentStatus: "done",
+        turn: 1,
+        labels: {},
+      },
+      "p-live",
+    );
+    assert.deepEqual(liveCalls, ["hc kill c-live", "hc rm c-live"]);
+
+    const deadCalls: string[] = [];
+    const deadMockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        deadCalls.push(`${cmd} ${args.join(" ")}`);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    await closeWorkerTerminal(
+      deadMockPi as never,
+      {
+        address: "c-dead",
+        name: "dead",
+        parent: "parent-1",
+        state: "exited",
+        agentStatus: "done",
+        turn: 1,
+        labels: {},
+      },
+      "p-dead",
+    );
+    assert.deepEqual(deadCalls, ["herdr-app do pane.close --pane p-dead", "hc rm c-dead"]);
+  });
+
+  it("does not call pane.focus when focus is in another tab/space or on parent pane", async () => {
+    for (const focusedStatus of [
+      { space: "sp-other", tab: "tb-other", focused_pane: "p-other" },
+      { space: "sp1", tab: "tb1", focused_pane: "p-parent" },
+    ]) {
+      const calls: string[] = [];
+      const mockPi = {
+        exec: async (cmd: string, args: string[]) => {
+          calls.push(`${cmd} ${args.join(" ")}`);
+          if (cmd === "hc" && args[0] === "ls") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ terminals: [{ address: "c1" }] }),
+              stderr: "",
+            };
+          }
+          if (cmd === "hc" && args[0] === "get" && args[1] === "c1") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "c1",
+                name: "review",
+                state: "live",
+                status: "done",
+                turn: 1,
+                labels: { "orchestrator.parent": "parent-1" },
+              }),
+              stderr: "",
+            };
+          }
+          if (cmd === "herdr-app" && args[0] === "status") {
+            return { code: 0, stdout: JSON.stringify(focusedStatus), stderr: "" };
+          }
+          if (cmd === "herdr-app" && args[0] === "ls") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                spaces: [
+                  {
+                    id: "sp1",
+                    tabs: [
+                      {
+                        id: "tb1",
+                        terminals: [
+                          { terminal: "parent-1", pane: "p-parent" },
+                          { terminal: "c1", pane: "p-c1" },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      };
+
+      const reaped = await reapFinishedWorkers(mockPi as never, "parent-1", true);
+      assert.deepEqual(reaped, ["review"]);
+      assert.ok(calls.includes("hc kill c1"));
+      assert.ok(calls.includes("hc rm c1"));
+      assert.ok(!calls.some((c) => c.includes("pane.close")));
+      assert.ok(!calls.some((c) => c.includes("pane.focus")));
+    }
+  });
+
+  it("restores focus to parentPane only when focus was on a reaped child pane", async () => {
+    const calls: string[] = [];
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ terminals: [{ address: "c1" }] }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "c1") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "c1",
+              name: "review",
+              state: "live",
+              status: "done",
+              turn: 1,
+              labels: { "orchestrator.parent": "parent-1" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp1", tab: "tb1", focused_pane: "p-c1" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [
+                        { terminal: "parent-1", pane: "p-parent" },
+                        { terminal: "c1", pane: "p-c1" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const reaped = await reapFinishedWorkers(mockPi as never, "parent-1", true);
+    assert.deepEqual(reaped, ["review"]);
+    assert.ok(calls.includes("hc kill c1"));
+    assert.ok(calls.includes("hc rm c1"));
+    assert.ok(!calls.some((c) => c.includes("pane.close")));
+    assert.ok(calls.includes("herdr-app do pane.focus --pane p-parent"));
   });
 });

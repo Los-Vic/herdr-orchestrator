@@ -47,9 +47,47 @@ interface RawHerdrAppLs {
 }
 
 export interface TabPaneContext {
+  spaceId: string;
+  tabId: string;
   parentPane: string;
   siblingPanes: Array<{ terminal: string; pane: string }>;
   allPaneByTerminal: Map<string, string>;
+}
+
+export interface WindowFocusStatus {
+  space: string | null;
+  tab: string | null;
+  focusedPane: string | null;
+}
+
+interface RawHerdrAppStatus {
+  space?: string | null;
+  tab?: string | null;
+  focused_pane?: string | null;
+}
+
+function stripMachinePrefix(id: string): string {
+  const idx = id.indexOf("/");
+  return idx >= 0 ? id.slice(idx + 1) : id;
+}
+
+export async function getWindowFocusStatus(
+  pi: ExtensionAPI,
+  timeout = 2000,
+): Promise<WindowFocusStatus | null> {
+  const res = await pi.exec("herdr-app", ["status"], { timeout });
+  if (res.code !== 0 || !res.stdout.trim()) return null;
+  try {
+    const raw = JSON.parse(res.stdout) as RawHerdrAppStatus;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    return {
+      space: typeof raw.space === "string" ? raw.space : null,
+      tab: typeof raw.tab === "string" ? raw.tab : null,
+      focusedPane: typeof raw.focused_pane === "string" ? raw.focused_pane : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function normalizeAgentStatus(raw: RawHcGet["status"]): string | null {
@@ -144,6 +182,8 @@ export async function getTabPaneContext(
   }
 
   const allPaneByTerminal = new Map<string, string>();
+  let spaceId: string | null = null;
+  let tabId: string | null = null;
   let parentPane: string | null = null;
   let siblingPanes: Array<{ terminal: string; pane: string }> = [];
 
@@ -157,6 +197,8 @@ export async function getTabPaneContext(
       }
       const parentEntry = terms.find((e) => e.terminal === parentAddress);
       if (parentEntry) {
+        spaceId = space.id;
+        tabId = tab.id;
         parentPane = parentEntry.pane;
         siblingPanes = terms
           .filter((e) => e.terminal !== parentAddress && Boolean(e.pane))
@@ -165,8 +207,8 @@ export async function getTabPaneContext(
     }
   }
 
-  if (!parentPane) return null;
-  return { parentPane, siblingPanes, allPaneByTerminal };
+  if (!parentPane || !spaceId || !tabId) return null;
+  return { spaceId, tabId, parentPane, siblingPanes, allPaneByTerminal };
 }
 
 export async function closeWorkerTerminal(
@@ -174,10 +216,10 @@ export async function closeWorkerTerminal(
   detail: TerminalDetail,
   paneId?: string,
 ): Promise<void> {
-  if (paneId) {
-    await pi.exec("herdr-app", ["do", "pane.close", "--pane", paneId], { timeout: 3000 });
-  } else if (detail.state === "live") {
+  if (detail.state === "live") {
     await pi.exec("hc", ["kill", detail.address], { timeout: 3000 });
+  } else if (paneId) {
+    await pi.exec("herdr-app", ["do", "pane.close", "--pane", paneId], { timeout: 3000 });
   }
   await pi.exec("hc", ["rm", detail.address], { timeout: 2000 });
 }
@@ -235,6 +277,40 @@ async function keepTerminalWithRetry(
   return false;
 }
 
+export async function waitForTerminalPane(
+  pi: ExtensionAPI,
+  parentAddress: string,
+  childAddress: string,
+  maxAttempts = 8,
+  delayMs = 100,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const ctx = await getTabPaneContext(pi, parentAddress);
+    if (ctx?.allPaneByTerminal.has(childAddress)) return true;
+    if (attempt < maxAttempts) {
+      await sleep(delayMs);
+    }
+  }
+  return false;
+}
+
+export async function adoptTerminalWithLabels(
+  pi: ExtensionAPI,
+  parentAddress: string,
+  childAddress: string,
+  spaceId: string,
+  tabId?: string,
+): Promise<boolean> {
+  const spaceLabel = `herdr.space=${stripMachinePrefix(spaceId)}`;
+  const tabLabel = tabId ? `herdr.tab=${stripMachinePrefix(tabId)}` : "herdr.tab=";
+  const res = await pi.exec("hc", ["label", childAddress, spaceLabel, tabLabel], {
+    timeout: 3000,
+  });
+  if (res.code !== 0) return false;
+  await waitForTerminalPane(pi, parentAddress, childAddress);
+  return true;
+}
+
 export async function reapFinishedWorkers(
   pi: ExtensionAPI,
   parentAddress: string,
@@ -253,18 +329,19 @@ export async function reapFinishedWorkers(
     });
     if (targets.length === 0) return [];
 
+    const focusStatus = await getWindowFocusStatus(pi);
     const tabCtx = await getTabPaneContext(pi, parentAddress);
-    let closedAnyPane = false;
+    const closedPaneIds = new Set<string>();
     const reaped: string[] = [];
 
     for (const c of targets) {
       const paneId = tabCtx?.allPaneByTerminal.get(c.address);
-      if (paneId) closedAnyPane = true;
+      if (paneId) closedPaneIds.add(paneId);
       await closeWorkerTerminal(pi, c, paneId);
       reaped.push(c.name ?? c.address);
     }
 
-    if (closedAnyPane && tabCtx) {
+    if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
       await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
         timeout: 2000,
       });
@@ -294,12 +371,17 @@ export async function attachSplitLayout(
       return "split:existing";
     }
 
+    const focusStatus = await getWindowFocusStatus(pi);
+    const isParentTabActive =
+      focusStatus !== null &&
+      focusStatus.space === tabCtx.spaceId &&
+      focusStatus.tab === tabCtx.tabId;
+    let restorePane = focusStatus?.focusedPane ?? tabCtx.parentPane;
+
     if (placement === "tab") {
-      const ok = await keepTerminalWithRetry(pi, childAddress, "tab");
-      if (!focusChild) {
-        await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
-          timeout: 2000,
-        });
+      const ok = await adoptTerminalWithLabels(pi, parentAddress, childAddress, tabCtx.spaceId);
+      if (ok && focusChild) {
+        await focusTerminalPane(pi, childAddress);
       }
       return ok ? "tab" : "bg(fallback)";
     }
@@ -316,6 +398,9 @@ export async function attachSplitLayout(
             (sibDetail.labels.writable !== "true" && sibDetail.agentStatus !== "working"))
         ) {
           await closeWorkerTerminal(pi, sibDetail, sib.pane);
+          if (restorePane === sib.pane) {
+            restorePane = tabCtx.parentPane;
+          }
           break;
         }
       }
@@ -324,37 +409,62 @@ export async function attachSplitLayout(
     }
 
     if (tabCtx.siblingPanes.length >= config.layout.maxStackPanes) {
-      const ok = await keepTerminalWithRetry(pi, childAddress, "tab");
-      if (!focusChild) {
-        await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
-          timeout: 2000,
-        });
+      const ok = await adoptTerminalWithLabels(pi, parentAddress, childAddress, tabCtx.spaceId);
+      if (ok && focusChild) {
+        await focusTerminalPane(pi, childAddress);
       }
       return ok ? "tab(stack-full)" : "bg(fallback)";
     }
 
-    let layoutResult = "split:right";
     if (tabCtx.siblingPanes.length === 0) {
-      await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
-        timeout: 2000,
-      });
-      const ok = await keepTerminalWithRetry(pi, childAddress, "right");
+      const ok = await adoptTerminalWithLabels(
+        pi,
+        parentAddress,
+        childAddress,
+        tabCtx.spaceId,
+        tabCtx.tabId,
+      );
       if (!ok) return "bg(fallback)";
-    } else {
+      if (focusChild) {
+        await focusTerminalPane(pi, childAddress);
+      }
+      return "split:right";
+    }
+
+    if (isParentTabActive) {
       const anchor = tabCtx.siblingPanes[tabCtx.siblingPanes.length - 1];
       await pi.exec("herdr-app", ["do", "pane.focus", "--pane", anchor.pane], {
         timeout: 2000,
       });
       const ok = await keepTerminalWithRetry(pi, childAddress, "down");
-      if (!ok) return "bg(fallback)";
-      layoutResult = "split:down";
+      if (!ok) {
+        if (!focusChild && restorePane !== anchor.pane) {
+          await pi.exec("herdr-app", ["do", "pane.focus", "--pane", restorePane], {
+            timeout: 2000,
+          });
+        }
+        return "bg(fallback)";
+      }
+      await waitForTerminalPane(pi, parentAddress, childAddress);
+      if (!focusChild) {
+        await pi.exec("herdr-app", ["do", "pane.focus", "--pane", restorePane], {
+          timeout: 2000,
+        });
+      }
+      return "split:down";
     }
 
-    if (!focusChild) {
-      await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
-        timeout: 2000,
-      });
+    const ok = await adoptTerminalWithLabels(
+      pi,
+      parentAddress,
+      childAddress,
+      tabCtx.spaceId,
+      tabCtx.tabId,
+    );
+    if (!ok) return "bg(fallback)";
+    if (focusChild) {
+      await focusTerminalPane(pi, childAddress);
     }
-    return layoutResult;
+    return "split:adopt";
   });
 }
