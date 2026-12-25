@@ -78,7 +78,7 @@ export function buildDispatchPayload(
   }
   const hasSendHint = /\bhc\s+send\b/.test(rawTask);
   if (!hasSendHint) {
-    parts.push(`完成或受阻时请使用 \`hc send ${parentAddress} "<精炼摘要>"\` 向父终端回报。`);
+    parts.push(`完成或受阻时请使用 \`hc send ${parentAddress} -- "<精炼摘要>"\` 向父终端回报。`);
   }
   const fullTask = parts.join("\n\n");
 
@@ -101,7 +101,7 @@ export function buildDispatchPayload(
 
   const compactMessage =
     `请先用 read 工具完整读取任务单 "${normalizedPath}" 并严格按要求执行。` +
-    `完成或受阻时必须用 hc send ${parentAddress} "<精炼摘要>" 向父终端回报。`;
+    `完成或受阻时必须用 hc send ${parentAddress} -- "<精炼摘要>" 向父终端回报。`;
   return { messageToSend: compactMessage, taskFile: normalizedPath };
 }
 
@@ -173,7 +173,76 @@ async function switchModeCommand(
   );
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isWorkerFinished(detail: TerminalDetail | null, initialTurn: number): boolean {
+  if (!detail) return true;
+  if (detail.state !== "live") return true;
+  if (
+    detail.agentStatus === "done" ||
+    detail.agentStatus === "error" ||
+    detail.agentStatus === "blocked"
+  ) {
+    return true;
+  }
+  if (detail.agentStatus === "idle" && detail.turn > initialTurn) {
+    return true;
+  }
+  return false;
+}
+
+function parseWaitResult(
+  rawOut: string,
+  code: number,
+  stderr: string,
+  aborted: boolean,
+): { waitResult: Record<string, unknown>; reason: string } {
+  let waitResult: Record<string, unknown>;
+  const trimmed = rawOut.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        waitResult = parsed as Record<string, unknown>;
+      } else {
+        waitResult = { raw: trimmed, code };
+      }
+    } catch {
+      waitResult = { raw: trimmed, code };
+    }
+  } else {
+    waitResult = {
+      reason: code === 0 ? "done" : "error",
+      code,
+      stderr: stderr.trim() || undefined,
+    };
+  }
+
+  let reason: string;
+  if (typeof waitResult.reason === "string" && waitResult.reason) {
+    reason = waitResult.reason;
+  } else if (aborted) {
+    reason = "aborted";
+    waitResult = {
+      ...waitResult,
+      reason: "aborted",
+      note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
+    };
+  } else if (code === 0) {
+    reason = "done";
+  } else {
+    reason = /timeout/i.test(trimmed) ? "timeout" : "error";
+  }
+
+  return { waitResult, reason };
+}
+
 export default function herdrOrchestrator(pi: ExtensionAPI): void {
+  if (!process.env.PYTHONUTF8) process.env.PYTHONUTF8 = "1";
+  if (!process.env.PYTHONIOENCODING) process.env.PYTHONIOENCODING = "utf-8";
+
   pi.registerFlag("role", {
     description: "Active sub-agent role ID managed by herdr-orchestrator",
     type: "string",
@@ -270,7 +339,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     if (!/\bhc\s+wait\b/.test(cmd)) return;
     const remaining = await autoReapIfNeeded(ctx);
     await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
-    reapedInCurrentTurn = true;
+    reapedInCurrentTurn = remaining !== null && remaining.length === 0;
   });
 
   pi.on("turn_end", async (_event, ctx) => {
@@ -292,19 +361,24 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to configured sub-agent roles instead of manually constructing hc run or herdr-app split commands.",
       "For single-worker dispatch, prefer wait: true to wait synchronously and eliminate extra parent glue turns.",
-      "For parallel multi-worker dispatch, pass wait: false on each call, then wait in a dedicated bash turn with `hc wait --children all --timeout 600` (or `--children any`); never mix `hc wait` with other tool calls in the same batch.",
+      "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and wait until all finish; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
+      "Never mix `hc wait` with other tool calls in the same batch.",
       "After dispatching, do not duplicate the investigation or review the sub-agent is performing, and do not poll with `hc read` mid-flight.",
     ],
     parameters: Type.Object({
-      role: Type.String({
-        description: "Role ID configured in harness.json (e.g. implementer, scout, reviewer, or project-defined roles)",
-      }),
-      task: Type.String({
-        description: "Task specification for the sub-agent",
-      }),
+      role: Type.Optional(
+        Type.String({
+          description: "Role ID configured in harness.json (single-worker mode; omit when using `workers`)",
+        }),
+      ),
+      task: Type.Optional(
+        Type.String({
+          description: "Task specification for the sub-agent (single-worker mode; omit when using `workers`)",
+        }),
+      ),
       name: Type.Optional(
         Type.String({
-          description: "Optional custom terminal name (1-32 chars of a-z0-9-_); disallowed when role is singleton",
+          description: "Optional custom terminal name (1-32 chars of a-z0-9-_); ignored with warning when role is singleton",
         }),
       ),
       reuse: Type.Optional(
@@ -320,14 +394,40 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
       wait: Type.Optional(
         Type.Boolean({
           description:
-            "Wait synchronously for the sub-agent to report or finish before returning (default: false; use true for single-worker dispatch, false for parallel multi-worker dispatch)",
+            "Wait synchronously for sub-agent(s) to report or finish before returning (default: false in single-worker mode, true in `workers` batch mode)",
         }),
       ),
       waitTimeout: Type.Optional(
         Type.Number({
           description:
-            "Wait timeout in seconds when wait=true (defaults to role.waitTimeout or layout.defaultWaitTimeout)",
+            "Wait timeout in seconds when waiting (defaults to role.waitTimeout or layout.defaultWaitTimeout)",
         }),
+      ),
+      workers: Type.Optional(
+        Type.Array(
+          Type.Object({
+            role: Type.String({
+              description: "Role ID configured in harness.json",
+            }),
+            task: Type.String({
+              description: "Task specification for this sub-agent",
+            }),
+            name: Type.Optional(
+              Type.String({
+                description: "Optional custom terminal name (auto-numbered when omitted in multi-worker batches for non-singleton roles)",
+              }),
+            ),
+            reuse: Type.Optional(
+              Type.Boolean({
+                description: "Reuse an existing idle terminal of the same name if available (default: true)",
+              }),
+            ),
+          }),
+          {
+            description:
+              "Batch parallel dispatch specifications; mutually exclusive with top-level `role` / `task`",
+          },
+        ),
       ),
     }),
 
@@ -339,343 +439,604 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         );
       }
 
+      const hasWorkers = params.workers !== undefined;
+      const hasSingle = params.role !== undefined || params.task !== undefined;
+      if (hasWorkers && hasSingle) {
+        throw new Error("不能同时传入 `workers` 数组与顶层 `role`/`task`，请二选一。");
+      }
+
+      type RawWorkerInput = {
+        role: string;
+        task: string;
+        name?: string;
+        reuse?: boolean;
+      };
+
+      let rawItems: RawWorkerInput[];
+      if (hasWorkers) {
+        if (!Array.isArray(params.workers) || params.workers.length === 0) {
+          throw new Error("`workers` 必须为非空数组。");
+        }
+        rawItems = params.workers;
+      } else {
+        if (!params.role || !params.task) {
+          throw new Error("请提供顶层 `role` 与 `task`，或提供非空 `workers` 数组。");
+        }
+        rawItems = [
+          {
+            role: params.role,
+            task: params.task,
+            name: params.name,
+            reuse: params.reuse,
+          },
+        ];
+      }
+
+      const isBatchMode = hasWorkers;
       const config = loadHarnessConfig(ctx.cwd);
-      const roleSpec = config.roles[params.role];
-      if (!roleSpec) {
-        const available = Object.keys(config.roles).join(", ") || "(none)";
-        throw new Error(
-          `未找到角色 "${params.role}"。当前可用角色: ${available}（检查 ~/.pi/agent/harness.json 或 .pi/harness.json）。`,
-        );
-      }
-
-      const tier = config.tiers[roleSpec.tier];
-      if (!tier) {
-        throw new Error(
-          `角色 "${params.role}" 绑定的档位 "${roleSpec.tier}" 未定义，请检查 ~/.pi/agent/harness.json。`,
-        );
-      }
-
-      const thinking: ThinkingLevel = roleSpec.thinking ?? tier.thinking;
-      const requestedName = params.name?.trim().toLowerCase();
-      if (requestedName && requestedName !== roleSpec.terminal && roleSpec.singleton) {
-        throw new Error(
-          `角色 "${params.role}" 为单例模式（singleton: true），固定终端名为 "${roleSpec.terminal}"，不支持自定义 name "${requestedName}"。`,
-        );
-      }
-
-      const termName = requestedName || roleSpec.terminal;
-      if (!TERMINAL_NAME_RE.test(termName)) {
-        throw new Error(
-          `非法终端名 "${termName}"：须为 1-32 位小写字母、数字、连字符或下划线。`,
-        );
-      }
-
-      const reuse = params.reuse ?? true;
       const focusChild = params.focus ?? false;
 
-      onUpdate?.({
-        content: [{ type: "text", text: `Preparing ${params.role} (${termName})...` }],
-        details: { phase: "prepare", role: params.role, terminal: termName },
-      });
+      type PreparedItem = {
+        role: string;
+        task: string;
+        reuse: boolean;
+        roleSpec: HarnessConfig["roles"][string];
+        tier: HarnessConfig["tiers"][string];
+        thinking: ThinkingLevel;
+        termName: string;
+        promptAbs?: string;
+        nameIgnoredWarning?: string;
+        existing: TerminalDetail | null;
+      };
 
-      const finalizeDispatch = async (
-        childAddress: string,
-        reused: boolean,
-        layout: string,
-        taskFile: string | null,
-      ) => {
-        hasKnownChildren = true;
+      const seenTermNames = new Set<string>();
+      const seenSingletons = new Set<string>();
+      const prepared: PreparedItem[] = [];
 
-        if (params.wait !== true) {
-          await refreshFooterStatus(pi, ctx, null);
-          const details = {
-            status: "dispatched",
-            reused,
-            role: params.role,
-            terminal: termName,
-            address: childAddress,
-            tier: roleSpec.tier,
-            model: `${tier.provider}/${tier.model}:${thinking}`,
-            layout,
-            taskFile,
-            nextStep: `hc wait ${termName}`,
-          };
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const item = rawItems[idx];
+        const roleSpec = config.roles[item.role];
+        if (!roleSpec) {
+          const available = Object.keys(config.roles).join(", ") || "(none)";
+          throw new Error(
+            `未找到角色 "${item.role}"。当前可用角色: ${available}（检查 ~/.pi/agent/harness.json 或 .pi/harness.json）。`,
+          );
+        }
+
+        const tier = config.tiers[roleSpec.tier];
+        if (!tier) {
+          throw new Error(
+            `角色 "${item.role}" 绑定的档位 "${roleSpec.tier}" 未定义，请检查 ~/.pi/agent/harness.json。`,
+          );
+        }
+
+        const thinking: ThinkingLevel = roleSpec.thinking ?? tier.thinking;
+        const requestedName = item.name?.trim().toLowerCase();
+        let termName: string;
+        let nameIgnoredWarning: string | undefined;
+
+        if (roleSpec.singleton) {
+          if (seenSingletons.has(item.role)) {
+            throw new Error(
+              `批量派单冲突：单例角色 "${item.role}"（singleton: true）在同一批次中最多只能出现 1 次。`,
+            );
+          }
+          seenSingletons.add(item.role);
+          if (requestedName && requestedName !== roleSpec.terminal) {
+            nameIgnoredWarning = `角色 "${item.role}" 为单例模式（singleton: true），已忽略自定义 name "${requestedName}" 并使用固定终端名 "${roleSpec.terminal}"。`;
+          }
+          termName = roleSpec.terminal;
+        } else if (requestedName) {
+          termName = requestedName;
+        } else if (rawItems.length > 1) {
+          termName = `${roleSpec.terminal}-${idx + 1}`;
+        } else {
+          termName = roleSpec.terminal;
+        }
+
+        if (!TERMINAL_NAME_RE.test(termName)) {
+          throw new Error(
+            `非法终端名 "${termName}"：须为 1-32 位小写字母、数字、连字符或下划线。`,
+          );
+        }
+
+        if (seenTermNames.has(termName)) {
+          throw new Error(`批量派单冲突：存在重复的终端名 "${termName}"，请显式指定不同的 name。`);
+        }
+        seenTermNames.add(termName);
+
+        let promptAbs: string | undefined;
+        if (roleSpec.prompt) {
+          promptAbs = path.resolve(ctx.cwd, roleSpec.prompt);
+          if (!fs.existsSync(promptAbs)) {
+            throw new Error(`角色 "${item.role}" 提示词文件不存在: ${promptAbs}`);
+          }
+        }
+
+        prepared.push({
+          role: item.role,
+          task: item.task,
+          reuse: item.reuse ?? true,
+          roleSpec,
+          tier,
+          thinking,
+          termName,
+          promptAbs,
+          nameIgnoredWarning,
+          existing: null,
+        });
+      }
+
+      // Pre-flight check existing terminals so any working conflict aborts before launching any worker
+      const existingList = await Promise.all(
+        prepared.map((p) => getTerminal(pi, p.termName, 2000)),
+      );
+      for (let i = 0; i < prepared.length; i++) {
+        const existing = existingList[i];
+        prepared[i].existing = existing;
+        if (existing && existing.state === "live" && existing.agentStatus === "working") {
+          throw new Error(
+            `终端 "${prepared[i].termName}" (${existing.address}) 正在执行任务（working），已拒绝覆盖发送。请先执行 \`hc wait ${prepared[i].termName}\` 或 \`hc interrupt ${prepared[i].termName}\`。`,
+          );
+        }
+      }
+
+      type DispatchedWorker = {
+        role: string;
+        termName: string;
+        childAddress: string;
+        reused: boolean;
+        tierId: string;
+        model: string;
+        layout: string;
+        taskFile: string | null;
+        initialTurn: number;
+        waitTimeoutDefault: number;
+        nameIgnoredWarning?: string;
+        status?: "completed" | "timeout" | "aborted";
+        reportDeliveredViaHcSend?: boolean;
+        waitResult?: Record<string, unknown>;
+        tailOutput?: string;
+      };
+
+      const launchOne = async (item: PreparedItem): Promise<DispatchedWorker> => {
+        onUpdate?.({
+          content: [{ type: "text", text: `Preparing ${item.role} (${item.termName})...` }],
+          details: { phase: "prepare", role: item.role, terminal: item.termName },
+        });
+
+        const existing = item.existing;
+        if (existing && existing.state === "live") {
+          if (item.reuse) {
+            const layout = await attachSplitLayout(
+              pi,
+              config,
+              parentAddress,
+              existing.address,
+              item.roleSpec.placement,
+              focusChild,
+            );
+            const { messageToSend, taskFile } = buildDispatchPayload(
+              ctx.cwd,
+              config,
+              item.termName,
+              item.role,
+              parentAddress,
+              item.task,
+              item.roleSpec.maxTurnsHint,
+            );
+            const sendRes = await pi.exec("hc", ["send", existing.address, "--", messageToSend], {
+              cwd: ctx.cwd,
+              timeout: 15000,
+              signal,
+            });
+            if (sendRes.code !== 0) {
+              throw new Error(
+                `复用终端 "${item.termName}" 发送任务失败 (code ${sendRes.code}): ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${item.termName}\` 检查终端画面。`,
+              );
+            }
+            return {
+              role: item.role,
+              termName: item.termName,
+              childAddress: existing.address,
+              reused: true,
+              tierId: item.roleSpec.tier,
+              model: `${item.tier.provider}/${item.tier.model}:${item.thinking}`,
+              layout,
+              taskFile,
+              initialTurn: existing.turn,
+              waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
+              nameIgnoredWarning: item.nameIgnoredWarning,
+            };
+          }
+
+          const tabCtx = await getTabPaneContext(pi, parentAddress);
+          const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
+          await closeWorkerTerminal(pi, existing, oldPane);
+        } else if (existing) {
+          await pi.exec("hc", ["rm", existing.address], { timeout: 2000 });
+        }
+
+        const piArgs: string[] = [
+          "pi",
+          "--provider",
+          item.tier.provider,
+          "--model",
+          item.tier.model,
+          "--thinking",
+          item.thinking,
+          "--role",
+          item.role,
+        ];
+
+        if (item.roleSpec.tools && item.roleSpec.tools.length > 0) {
+          piArgs.push("--tools", item.roleSpec.tools.join(","));
+        }
+
+        if (item.promptAbs) {
+          piArgs.push("--append-system-prompt", item.promptAbs);
+        }
+
+        const runArgs: string[] = [
+          "run",
+          "--bg",
+          "--json",
+          ...(config.layout.notifyParent ? [] : ["--no-notify"]),
+          "--name",
+          item.termName,
+          "--label",
+          `role=${item.role}`,
+          "--label",
+          `writable=${item.roleSpec.writable ? "true" : "false"}`,
+          "--label",
+          `orchestrator.parent=${parentAddress}`,
+          "--cwd",
+          ctx.cwd,
+          ...piArgs,
+        ];
+
+        onUpdate?.({
+          content: [{ type: "text", text: `Starting ${item.termName} (${item.tier.model}:${item.thinking})...` }],
+          details: { phase: "launch", role: item.role, terminal: item.termName },
+        });
+
+        const runRes = await pi.exec("hc", runArgs, {
+          cwd: ctx.cwd,
+          timeout: 15000,
+          signal,
+        });
+        if (runRes.code !== 0) {
+          throw new Error(
+            `启动子终端 "${item.termName}" 失败 (code ${runRes.code}): ${runRes.stderr || runRes.stdout}`,
+          );
+        }
+
+        let childAddress = item.termName;
+        try {
+          const parsed = JSON.parse(runRes.stdout) as { address?: string; terminal?: string };
+          childAddress = parsed.address ?? parsed.terminal ?? item.termName;
+        } catch {
+          const created = await getTerminal(pi, item.termName, 2000);
+          if (created) childAddress = created.address;
+        }
+
+        const layout = await attachSplitLayout(
+          pi,
+          config,
+          parentAddress,
+          childAddress,
+          item.roleSpec.placement,
+          focusChild,
+        );
+
+        onUpdate?.({
+          content: [{ type: "text", text: `Waiting for ${item.termName} (${childAddress}) readiness...` }],
+          details: { phase: "wait-ready", address: childAddress, layout },
+        });
+
+        await pi.exec("hc", ["wait", childAddress, "--timeout", "30"], {
+          cwd: ctx.cwd,
+          timeout: 35000,
+          signal,
+        });
+
+        const { messageToSend, taskFile } = buildDispatchPayload(
+          ctx.cwd,
+          config,
+          item.termName,
+          item.role,
+          parentAddress,
+          item.task,
+          item.roleSpec.maxTurnsHint,
+        );
+
+        const sendRes = await pi.exec("hc", ["send", childAddress, "--", messageToSend], {
+          cwd: ctx.cwd,
+          timeout: 15000,
+          signal,
+        });
+        if (sendRes.code !== 0) {
+          throw new Error(
+            `子终端 "${item.termName}" (${childAddress}) 已启动但发送首条任务失败: ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${item.termName}\` 检查是否有信任弹窗或报错。`,
+          );
+        }
+
+        return {
+          role: item.role,
+          termName: item.termName,
+          childAddress,
+          reused: false,
+          tierId: item.roleSpec.tier,
+          model: `${item.tier.provider}/${item.tier.model}:${item.thinking}`,
+          layout,
+          taskFile,
+          initialTurn: 0,
+          waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
+          nameIgnoredWarning: item.nameIgnoredWarning,
+        };
+      };
+
+      const dispatched = isBatchMode
+        ? await Promise.all(prepared.map((item) => launchOne(item)))
+        : [await launchOne(prepared[0])];
+
+      hasKnownChildren = true;
+
+      const formatWorkerDetails = (
+        w: DispatchedWorker,
+        status: "dispatched" | "completed" | "timeout" | "aborted",
+      ): Record<string, unknown> => {
+        const base: Record<string, unknown> = {
+          status,
+          reused: w.reused,
+          role: w.role,
+          terminal: w.termName,
+          address: w.childAddress,
+          tier: w.tierId,
+          model: w.model,
+          layout: w.layout,
+          taskFile: w.taskFile,
+          ...(w.nameIgnoredWarning ? { nameIgnoredWarning: w.nameIgnoredWarning } : {}),
+        };
+        if (status === "dispatched") {
+          base.nextStep = `hc wait ${w.termName}`;
+          return base;
+        }
+        base.waitResult = w.waitResult;
+        base.reportDeliveredViaHcSend = Boolean(w.reportDeliveredViaHcSend);
+        if (w.tailOutput !== undefined) {
+          base.tailOutput = w.tailOutput;
+        }
+        return base;
+      };
+
+      const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
+      if (!shouldWait) {
+        await refreshFooterStatus(pi, ctx, null);
+        if (!isBatchMode) {
+          const details = formatWorkerDetails(dispatched[0], "dispatched");
           return {
             content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
             details,
           };
         }
-
-        const rawWaitTimeout =
-          typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
-            ? params.waitTimeout
-            : (roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout);
-        const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
-        onUpdate?.({
-          content: [{ type: "text", text: `Waiting for ${termName} (${childAddress}) up to ${waitSec}s...` }],
-          details: {
-            phase: "wait-done",
-            role: params.role,
-            terminal: termName,
-            address: childAddress,
-            waitTimeout: waitSec,
-          },
-        });
-
-        let waitResult: Record<string, unknown>;
-        let reason: string;
-        if (signal?.aborted) {
-          reason = "aborted";
-          waitResult = {
-            reason: "aborted",
-            note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
-          };
-        } else {
-          try {
-            const waitRes = await pi.exec(
-              "hc",
-              ["wait", childAddress, "--timeout", String(waitSec), "--json"],
-              {
-                cwd: ctx.cwd,
-                timeout: (waitSec + 15) * 1000,
-                signal,
-              },
-            );
-            const rawOut = (waitRes.stdout ?? "").trim();
-            if (rawOut) {
-              try {
-                const parsed = JSON.parse(rawOut);
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                  waitResult = parsed as Record<string, unknown>;
-                } else {
-                  waitResult = { raw: rawOut, code: waitRes.code };
-                }
-              } catch {
-                waitResult = { raw: rawOut, code: waitRes.code };
-              }
-            } else {
-              waitResult = {
-                reason: waitRes.code === 0 ? "done" : "error",
-                code: waitRes.code,
-                stderr: (waitRes.stderr ?? "").trim() || undefined,
-              };
-            }
-
-            if (typeof waitResult.reason === "string" && waitResult.reason) {
-              reason = waitResult.reason;
-            } else if (signal?.aborted) {
-              reason = "aborted";
-              waitResult = {
-                ...waitResult,
-                reason: "aborted",
-                note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
-              };
-            } else if (waitRes.code === 0) {
-              reason = "done";
-            } else {
-              reason = /timeout/i.test(rawOut) ? "timeout" : "error";
-            }
-          } catch {
-            reason = "aborted";
-            waitResult = {
-              reason: "aborted",
-              note: "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.",
-            };
-          }
-        }
-
-        let tailOutput: string | undefined;
-        if (reason !== "message" && reason !== "timeout" && reason !== "aborted") {
-          tailOutput = (await readTerminalOutput(pi, childAddress, 120)) ?? undefined;
-        }
-
-        let remaining: TerminalDetail[] | null = null;
-        if (reason !== "timeout" && reason !== "aborted") {
-          remaining = await autoReapIfNeeded(ctx);
-          reapedInCurrentTurn = true;
-        }
-
-        await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
-        const status: "completed" | "timeout" | "aborted" =
-          reason === "timeout" ? "timeout" : reason === "aborted" ? "aborted" : "completed";
         const details: Record<string, unknown> = {
-          status,
-          reused,
-          role: params.role,
-          terminal: termName,
-          address: childAddress,
-          tier: roleSpec.tier,
-          model: `${tier.provider}/${tier.model}:${thinking}`,
-          layout,
-          taskFile,
-          waitResult,
-          reportDeliveredViaHcSend: reason === "message",
-          ...(tailOutput !== undefined ? { tailOutput } : {}),
+          status: "dispatched",
+          workers: dispatched.map((w) => formatWorkerDetails(w, "dispatched")),
         };
         return {
           content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
           details,
         };
+      }
+
+      const rawWaitTimeout =
+        typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
+          ? params.waitTimeout
+          : Math.max(...dispatched.map((w) => w.waitTimeoutDefault));
+      const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
+      const deadline = Date.now() + waitSec * 1000;
+
+      onUpdate?.({
+        content: [
+          {
+            type: "text",
+            text:
+              dispatched.length === 1
+                ? `Waiting for ${dispatched[0].termName} (${dispatched[0].childAddress}) up to ${waitSec}s...`
+                : `Waiting for ${dispatched.length} workers (${dispatched.map((w) => w.termName).join(", ")}) up to ${waitSec}s...`,
+          },
+        ],
+        details: {
+          phase: "wait-done",
+          terminals: dispatched.map((w) => ({
+            role: w.role,
+            terminal: w.termName,
+            address: w.childAddress,
+          })),
+          waitTimeout: waitSec,
+        },
+      });
+
+      const pending = new Map<string, DispatchedWorker>(
+        dispatched.map((w) => [w.childAddress, w]),
+      );
+      const abortNote =
+        "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.";
+
+      const settleWorkerFromStatus = async (
+        worker: DispatchedWorker,
+        waitResult: Record<string, unknown>,
+      ) => {
+        worker.status = "completed";
+        worker.reportDeliveredViaHcSend = false;
+        worker.waitResult = waitResult;
+        worker.tailOutput = (await readTerminalOutput(pi, worker.childAddress, 120)) ?? undefined;
+        pending.delete(worker.childAddress);
       };
 
-      const existing = await getTerminal(pi, termName, 2000);
-      if (existing && existing.state === "live") {
-        if (existing.agentStatus === "working") {
-          throw new Error(
-            `终端 "${termName}" (${existing.address}) 正在执行任务（working），已拒绝覆盖发送。请先执行 \`hc wait ${termName}\` 或 \`hc interrupt ${termName}\`。`,
-          );
+      const checkOtherPendingFinished = async (skipAddr?: string) => {
+        const candidates = Array.from(pending.values()).filter((w) => w.childAddress !== skipAddr);
+        for (const w of candidates) {
+          const detail = await getTerminal(pi, w.childAddress, 2000);
+          if (isWorkerFinished(detail, w.initialTurn)) {
+            await settleWorkerFromStatus(w, {
+              reason: detail?.agentStatus ?? "done",
+              observedWhileWaiting: true,
+            });
+          }
+        }
+      };
+
+      while (pending.size > 0) {
+        if (signal?.aborted) {
+          for (const w of pending.values()) {
+            w.status = "aborted";
+            w.reportDeliveredViaHcSend = false;
+            w.waitResult = { reason: "aborted", note: abortNote };
+          }
+          pending.clear();
+          break;
         }
 
-        if (reuse) {
-          const layout = await attachSplitLayout(
-            pi,
-            config,
-            parentAddress,
-            existing.address,
-            roleSpec.placement,
-            focusChild,
+        const remMs = deadline - Date.now();
+        if (remMs <= 0) {
+          for (const w of pending.values()) {
+            w.status = "timeout";
+            w.reportDeliveredViaHcSend = false;
+            w.waitResult = { reason: "timeout" };
+          }
+          pending.clear();
+          break;
+        }
+
+        const targetAddr = pending.keys().next().value as string;
+        const targetWorker = pending.get(targetAddr)!;
+        const remSec = Math.max(1, Math.ceil(remMs / 1000));
+        const iterStart = Date.now();
+        const pendingBefore = pending.size;
+
+        let waitResult: Record<string, unknown>;
+        let reason: string;
+        try {
+          const waitRes = await pi.exec(
+            "hc",
+            ["wait", targetAddr, "--timeout", String(remSec), "--json"],
+            {
+              cwd: ctx.cwd,
+              timeout: (remSec + 15) * 1000,
+              signal,
+            },
           );
-          const { messageToSend, taskFile } = buildDispatchPayload(
-            ctx.cwd,
-            config,
-            termName,
-            params.role,
-            parentAddress,
-            params.task,
-            roleSpec.maxTurnsHint,
+          const parsed = parseWaitResult(
+            waitRes.stdout ?? "",
+            waitRes.code,
+            waitRes.stderr ?? "",
+            Boolean(signal?.aborted),
           );
-          const sendRes = await pi.exec("hc", ["send", existing.address, messageToSend], {
-            cwd: ctx.cwd,
-            timeout: 15000,
-            signal,
-          });
-          if (sendRes.code !== 0) {
-            throw new Error(
-              `复用终端 "${termName}" 发送任务失败 (code ${sendRes.code}): ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${termName}\` 检查终端画面。`,
-            );
+          waitResult = parsed.waitResult;
+          reason = parsed.reason;
+        } catch {
+          for (const w of pending.values()) {
+            w.status = "aborted";
+            w.reportDeliveredViaHcSend = false;
+            w.waitResult = { reason: "aborted", note: abortNote };
+          }
+          pending.clear();
+          break;
+        }
+
+        if (reason === "aborted") {
+          for (const w of pending.values()) {
+            w.status = "aborted";
+            w.reportDeliveredViaHcSend = false;
+            w.waitResult = { ...waitResult, reason: "aborted", note: abortNote };
+          }
+          pending.clear();
+          break;
+        }
+
+        if (reason === "timeout") {
+          for (const w of pending.values()) {
+            w.status = "timeout";
+            w.reportDeliveredViaHcSend = false;
+            w.waitResult = waitResult;
+          }
+          pending.clear();
+          break;
+        }
+
+        if (reason === "message") {
+          const from = typeof waitResult.from === "string" ? waitResult.from : undefined;
+          let matched: DispatchedWorker | undefined;
+          if (from) {
+            matched =
+              pending.get(from) ??
+              Array.from(pending.values()).find((w) => w.termName === from);
           }
 
-          return await finalizeDispatch(existing.address, true, layout, taskFile);
+          if (matched) {
+            matched.status = "completed";
+            matched.reportDeliveredViaHcSend = true;
+            matched.waitResult = waitResult;
+            pending.delete(matched.childAddress);
+          } else if (!from && dispatched.length === 1 && pending.has(targetAddr)) {
+            targetWorker.status = "completed";
+            targetWorker.reportDeliveredViaHcSend = true;
+            targetWorker.waitResult = waitResult;
+            pending.delete(targetAddr);
+          } else {
+            await checkOtherPendingFinished();
+          }
+        } else {
+          await settleWorkerFromStatus(targetWorker, waitResult);
+          await checkOtherPendingFinished(targetAddr);
         }
 
-        const tabCtx = await getTabPaneContext(pi, parentAddress);
-        const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
-        await closeWorkerTerminal(pi, existing, oldPane);
-      } else if (existing) {
-        await pi.exec("hc", ["rm", existing.address], { timeout: 2000 });
-      }
-
-      const piArgs: string[] = [
-        "pi",
-        "--provider",
-        tier.provider,
-        "--model",
-        tier.model,
-        "--thinking",
-        thinking,
-        "--role",
-        params.role,
-      ];
-
-      if (roleSpec.tools && roleSpec.tools.length > 0) {
-        piArgs.push("--tools", roleSpec.tools.join(","));
-      }
-
-      if (roleSpec.prompt) {
-        const promptAbs = path.resolve(ctx.cwd, roleSpec.prompt);
-        if (!fs.existsSync(promptAbs)) {
-          throw new Error(
-            `角色 "${params.role}" 提示词文件不存在: ${promptAbs}`,
-          );
+        if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
+          const detail = await getTerminal(pi, targetAddr, 2000);
+          if (isWorkerFinished(detail, targetWorker.initialTurn)) {
+            await settleWorkerFromStatus(targetWorker, waitResult);
+          } else {
+            await sleep(200);
+          }
         }
-        piArgs.push("--append-system-prompt", promptAbs);
       }
 
-      const runArgs: string[] = [
-        "run",
-        "--bg",
-        "--json",
-        ...(config.layout.notifyParent ? [] : ["--no-notify"]),
-        "--name",
-        termName,
-        "--label",
-        `role=${params.role}`,
-        "--label",
-        `writable=${roleSpec.writable ? "true" : "false"}`,
-        "--label",
-        `orchestrator.parent=${parentAddress}`,
-        "--cwd",
-        ctx.cwd,
-        ...piArgs,
-      ];
-
-      onUpdate?.({
-        content: [{ type: "text", text: `Starting ${termName} (${tier.model}:${thinking})...` }],
-        details: { phase: "launch", role: params.role, terminal: termName },
-      });
-
-      const runRes = await pi.exec("hc", runArgs, {
-        cwd: ctx.cwd,
-        timeout: 15000,
-        signal,
-      });
-      if (runRes.code !== 0) {
-        throw new Error(
-          `启动子终端 "${termName}" 失败 (code ${runRes.code}): ${runRes.stderr || runRes.stdout}`,
-        );
+      const anyCompleted = dispatched.some((w) => w.status === "completed");
+      let remaining: TerminalDetail[] | null = null;
+      if (anyCompleted) {
+        remaining = await autoReapIfNeeded(ctx);
+        reapedInCurrentTurn = remaining !== null && remaining.length === 0;
       }
 
-      let childAddress = termName;
-      try {
-        const parsed = JSON.parse(runRes.stdout) as { address?: string; terminal?: string };
-        childAddress = parsed.address ?? parsed.terminal ?? termName;
-      } catch {
-        const created = await getTerminal(pi, termName, 2000);
-        if (created) childAddress = created.address;
+      await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+
+      const overallStatus: "completed" | "timeout" | "aborted" = dispatched.some(
+        (w) => w.status === "aborted",
+      )
+        ? "aborted"
+        : dispatched.some((w) => w.status === "timeout")
+          ? "timeout"
+          : "completed";
+
+      if (!isBatchMode) {
+        const w = dispatched[0];
+        const details = formatWorkerDetails(w, w.status ?? overallStatus);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+          details,
+        };
       }
 
-      const layout = await attachSplitLayout(
-        pi,
-        config,
-        parentAddress,
-        childAddress,
-        roleSpec.placement,
-        focusChild,
-      );
-
-      onUpdate?.({
-        content: [{ type: "text", text: `Waiting for ${termName} (${childAddress}) readiness...` }],
-        details: { phase: "wait-ready", address: childAddress, layout },
-      });
-
-      await pi.exec("hc", ["wait", childAddress, "--timeout", "30"], {
-        cwd: ctx.cwd,
-        timeout: 35000,
-        signal,
-      });
-
-      const { messageToSend, taskFile } = buildDispatchPayload(
-        ctx.cwd,
-        config,
-        termName,
-        params.role,
-        parentAddress,
-        params.task,
-        roleSpec.maxTurnsHint,
-      );
-
-      const sendRes = await pi.exec("hc", ["send", childAddress, messageToSend], {
-        cwd: ctx.cwd,
-        timeout: 15000,
-        signal,
-      });
-      if (sendRes.code !== 0) {
-        throw new Error(
-          `子终端 "${termName}" (${childAddress}) 已启动但发送首条任务失败: ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${termName}\` 检查是否有信任弹窗或报错。`,
-        );
-      }
-
-      return await finalizeDispatch(childAddress, false, layout, taskFile);
+      const details: Record<string, unknown> = {
+        status: overallStatus,
+        workers: dispatched.map((w) => formatWorkerDetails(w, w.status ?? overallStatus)),
+      };
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+        details,
+      };
     },
   });
 

@@ -4,7 +4,7 @@
 
 ## 功能概览
 
-- **`herdr_dispatch` 工具**：按 `harness.json` 中定义的角色启动或复用子 Agent 终端，自动完成模型/thinking/工具权限注入；支持 `wait: true` 同步等待单任务回报（或 `wait: false` 并行派单后统一等待）。
+- **`herdr_dispatch` 工具**：按 `harness.json` 中定义的角色启动或复用子 Agent 终端，自动完成模型/thinking/工具权限注入；支持单任务 `wait: true` 同步等待，以及 `workers` 数组一次并行派发并默认同步汇聚等待。
 - **Master-Stack 分屏布局**：自动将子终端排布到右侧分屏栈（超出 `maxStackPanes` 时优先回收空闲只读窗格，否则回落到新 Tab），并支持任务完成后自动清理（`autoCloseOnDone`）。
 - **长任务落盘**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时，自动写入 Markdown 任务单并指示子 Agent 读取执行，避免终端输入截断。
 - **轮次预算提示**：角色配置 `maxTurnsHint` 时，自动向任务文本注入聚焦收口提示（任务已含预算提示时自动去重）。
@@ -33,7 +33,7 @@
 pi install git:github.com/Los-Vic/herdr-orchestrator
 
 # 锁定到指定版本 tag
-pi install git:github.com/Los-Vic/herdr-orchestrator@v0.2.0
+pi install git:github.com/Los-Vic/herdr-orchestrator@v0.3.0
 ```
 
 临时试用（不写入配置）：
@@ -65,10 +65,10 @@ cp harness.example.json ~/.pi/agent/harness.json
 3. 环境变量覆盖：`PI_HARNESS_TIER_<TIER_NAME>=<provider>/<model>[:<thinking>]`
    - 例如：`PI_HARNESS_TIER_FAST=google/gemini-2.5-flash:low`
 
-### 单任务同步 / 并行异步最佳实践
+### 单任务同步 / 并行批量汇聚最佳实践
 
 - **单任务派单**：传 `wait: true`（可按需指定 `waitTimeout`），一次工具调用即可等待回报、自动回收并在未走 `hc send` 时抓取尾部屏幕输出（`tailOutput`），省去父会话胶水轮次。
-- **并行多任务派单**：每个 `herdr_dispatch` 传 `wait: false`，随后在独立 bash 轮次执行 `hc wait --children all --timeout 600`（或 `--children any`）；严禁把 `hc wait` 与其它工具混在同一批调用。
+- **并行多任务派单**：优先使用单次 `herdr_dispatch({ workers: [{ role, task, name? }, ...], wait: true })` 一步完成并行派发与汇聚等待（`workers` 模式默认 `wait: true`；未传 `name` 的非单例角色会自动编号为 `<terminal>-1`、`<terminal>-2`）。仅在需要“先到先处理”流式响应时，才传 `wait: false` 并配合独立的 `hc wait --children any --timeout 600` bash 轮次；严禁把 `hc wait` 与其它工具混在同一批调用。
 - **避免重复劳动与读屏轮询**：派单后主会话不重复做子代理正在执行的调查/审查，也不中途循环执行 `hc read`。
 
 ### 主要配置字段

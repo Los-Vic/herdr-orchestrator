@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0] - 2026-12-25
+
+- Added native parallel batch dispatch & synchronous convergence via `herdr_dispatch({ workers: [...], wait: true })`, with auto-numbering for non-singleton unnamed workers (e.g. `scout-1`, `scout-2`), pre-flight duplicate/working conflict checks, concurrent launch/send via `Promise.all`, and out-of-order `hc send` message convergence.
+- Added `--` argument separator to all `hc send` calls (both `herdr_dispatch` execution and `buildDispatchPayload` prompt templates) to prevent payloads starting with `- ` from being parsed as CLI flags.
+- Defaulted `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` at `herdrOrchestrator(pi)` startup to avoid Windows `gbk` encoding failures in child Python processes.
+- Graceful fallback when a custom `name` is passed to a `singleton: true` role: uses the fixed `role.terminal` and returns `nameIgnoredWarning` instead of throwing (batch mode still rejects duplicate singleton roles or duplicate resolved terminal names).
+- Fixed `reapedInCurrentTurn` being set prematurely when live child terminals still remain after `autoReapIfNeeded`, ensuring `turn_end` performs final pane cleanup.
+- Ignored `package-lock.json` in `.gitignore` and expanded unit tests in `test/orchestrator.test.ts`.
+
 ## [0.2.0] - 2026-12-24
 
 - Added `layout.taskFileLineThreshold` (default `40`), `layout.defaultWaitTimeout` (default `600`), raised `layout.taskFileThreshold` default from `500` to `2500`, and added optional `role.maxTurnsHint` / `role.waitTimeout`.

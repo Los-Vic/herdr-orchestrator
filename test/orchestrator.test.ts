@@ -10,6 +10,7 @@ import { afterEach, describe, it } from "node:test";
 const TYPEBOX_STUB = `
 export const Type = {
   Object: (props) => ({ type: "object", properties: props }),
+  Array: (items, opts = {}) => ({ type: "array", items, ...opts }),
   String: (opts = {}) => ({ type: "string", ...opts }),
   Boolean: (opts = {}) => ({ type: "boolean", ...opts }),
   Number: (opts = {}) => ({ type: "number", ...opts }),
@@ -174,7 +175,7 @@ describe("buildDispatchPayload", () => {
     assert.equal(res.taskFile, null);
     assert.match(res.messageToSend, /查找符号定义/);
     assert.match(res.messageToSend, /预算约束：请聚焦核心目标，尽量在 12 轮工具调用内收口并回报，避免无关全量扫描。/);
-    assert.match(res.messageToSend, /hc send t1/);
+    assert.match(res.messageToSend, /hc send t1 -- "<精炼摘要>"/);
   });
 
   it("deduplicates budget hint and hc send hint when already present", () => {
@@ -195,6 +196,7 @@ describe("buildDispatchPayload", () => {
     assert.ok(charRes.taskFile !== null);
     assert.ok(fs.existsSync(charRes.taskFile!));
     assert.match(charRes.messageToSend, /请先用 read 工具完整读取任务单/);
+    assert.match(charRes.messageToSend, /hc send t1 -- "<精炼摘要>"/);
 
     const cfgLine = makeConfig(path.join(cwd, "tasks-line"), 2500, 40);
     const manyLines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n");
@@ -363,6 +365,14 @@ describe("herdr_dispatch wait: true path", () => {
             singleton: true,
             maxTurnsHint: 12,
           },
+          scout: {
+            tier: "plan",
+            terminal: "scout",
+            placement: "bg",
+            writable: false,
+            singleton: false,
+            maxTurnsHint: 12,
+          },
         },
       }),
       "utf8",
@@ -453,7 +463,7 @@ describe("herdr_dispatch wait: true path", () => {
       assert.equal(result.details.tailOutput, undefined);
       assert.ok(calls.some((c) => c === "hc rm child-1"));
       assert.ok(!calls.some((c) => c.startsWith("hc read ")));
-      assert.ok(calls.some((c) => c.startsWith("hc send child-1 ") && c.includes("12 轮工具调用内收口")));
+      assert.ok(calls.some((c) => c.startsWith("hc send child-1 -- ") && c.includes("12 轮工具调用内收口")));
     } finally {
       h.cleanup();
     }
@@ -617,6 +627,241 @@ describe("herdr_dispatch wait: true path", () => {
       const turnEnd = h.events.get("turn_end") ?? [];
       for (const fn of turnEnd) await fn({}, h.ctx);
       assert.equal(calls.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("falls back to fixed terminal name with warning when custom name is passed to singleton role", async () => {
+    const cwd = makeTempDir("herdr-ext-singleton-");
+    const calls: string[] = [];
+    let reaped = false;
+
+    const h = setupExtensionHarness(cwd, async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "hc" && args[0] === "get" && args[1] === "review") {
+        return { code: 1, stdout: "", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "run") {
+        return { code: 0, stdout: JSON.stringify({ address: "child-s" }), stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+        return { code: 0, stdout: "ready", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "send") {
+        return { code: 0, stdout: "sent", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+        return { code: 0, stdout: JSON.stringify({ reason: "message", from: "child-s" }), stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "ls") {
+        return { code: 0, stdout: JSON.stringify({ terminals: !reaped ? [{ address: "child-s" }] : [] }), stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "get" && args[1] === "child-s") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            address: "child-s",
+            name: "review",
+            state: "live",
+            status: "done",
+            turn: 1,
+            labels: { "orchestrator.parent": "parent-1" },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr-app" && args[0] === "ls") return { code: 1, stdout: "", stderr: "" };
+      if (cmd === "hc" && (args[0] === "kill" || args[0] === "rm")) {
+        reaped = true;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      const result = await h.dispatchTool.execute(
+        "call-singleton",
+        { role: "reviewer", name: "custom-review", task: "review CL 999", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(result.details.status, "completed");
+      assert.equal(result.details.terminal, "review");
+      assert.match(String(result.details.nameIgnoredWarning), /singleton: true/);
+      assert.match(String(result.details.nameIgnoredWarning), /custom-review/);
+      assert.ok(calls.some((c) => c.startsWith("hc send child-s -- ")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("supports parallel workers batch with auto-numbering and out-of-order message convergence", async () => {
+    const cwd = makeTempDir("herdr-ext-batch-");
+    const calls: string[] = [];
+    const alive = new Set<string>();
+    const waitCallCount = { n: 0 };
+    const statusByAddr = new Map<string, string>();
+
+    const h = setupExtensionHarness(cwd, async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "hc" && args[0] === "get" && (args[1] === "scout-1" || args[1] === "scout-2")) {
+        return { code: 1, stdout: "", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "run") {
+        const nameIdx = args.indexOf("--name");
+        const name = nameIdx >= 0 ? args[nameIdx + 1] : "";
+        const addr = name === "scout-1" ? "c1" : "c2";
+        alive.add(addr);
+        statusByAddr.set(addr, "working");
+        return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+        return { code: 0, stdout: "ready", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "send") {
+        return { code: 0, stdout: "sent", stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+        waitCallCount.n += 1;
+        if (waitCallCount.n === 1) {
+          // Waiting on c1, but c2 reports first!
+          assert.equal(args[1], "c1");
+          statusByAddr.set("c2", "done");
+          return { code: 0, stdout: JSON.stringify({ reason: "message", from: "c2" }), stderr: "" };
+        }
+        // Second wait continues waiting on c1 and receives c1's report
+        assert.equal(args[1], "c1");
+        statusByAddr.set("c1", "done");
+        return { code: 0, stdout: JSON.stringify({ reason: "message", from: "c1" }), stderr: "" };
+      }
+      if (cmd === "hc" && args[0] === "ls") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ terminals: Array.from(alive).map((address) => ({ address })) }),
+          stderr: "",
+        };
+      }
+      if (cmd === "hc" && args[0] === "get" && (args[1] === "c1" || args[1] === "c2")) {
+        const addr = args[1];
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            address: addr,
+            name: addr === "c1" ? "scout-1" : "scout-2",
+            state: "live",
+            status: statusByAddr.get(addr) ?? "done",
+            turn: 1,
+            labels: { "orchestrator.parent": "parent-1" },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr-app" && args[0] === "ls") return { code: 1, stdout: "", stderr: "" };
+      if (cmd === "hc" && (args[0] === "kill" || args[0] === "rm")) {
+        alive.delete(args[1]);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      const result = await h.dispatchTool.execute(
+        "call-batch",
+        {
+          workers: [
+            { role: "scout", task: "investigate A" },
+            { role: "scout", task: "investigate B" },
+          ],
+        },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(result.details.status, "completed");
+      assert.equal(result.details.workers.length, 2);
+      assert.equal(result.details.workers[0].terminal, "scout-1");
+      assert.equal(result.details.workers[1].terminal, "scout-2");
+      assert.equal(result.details.workers[0].reportDeliveredViaHcSend, true);
+      assert.equal(result.details.workers[1].reportDeliveredViaHcSend, true);
+      assert.equal(waitCallCount.n, 2);
+      assert.ok(calls.some((c) => c.startsWith("hc send c1 -- ")));
+      assert.ok(calls.some((c) => c.startsWith("hc send c2 -- ")));
+
+      await assert.rejects(
+        () =>
+          h.dispatchTool.execute(
+            "call-dup-singleton",
+            {
+              workers: [
+                { role: "reviewer", task: "a" },
+                { role: "reviewer", task: "b" },
+              ],
+            },
+            undefined,
+            undefined,
+            h.ctx,
+          ),
+        /单例角色/,
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("does not skip turn_end reap when live children remain after hc wait", async () => {
+    const cwd = makeTempDir("herdr-ext-reap-");
+    const calls: string[] = [];
+    let childStatus = "working";
+    let childExists = true;
+
+    const h = setupExtensionHarness(cwd, async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "hc" && args[0] === "ls") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ terminals: childExists ? [{ address: "child-r" }] : [] }),
+          stderr: "",
+        };
+      }
+      if (cmd === "hc" && args[0] === "get" && args[1] === "child-r") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            address: "child-r",
+            name: "review",
+            state: "live",
+            status: childStatus,
+            turn: 1,
+            labels: { "orchestrator.parent": "parent-1" },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr-app" && args[0] === "ls") return { code: 1, stdout: "", stderr: "" };
+      if (cmd === "hc" && (args[0] === "kill" || args[0] === "rm")) {
+        childExists = false;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      // Simulate session_start discovering 1 active child
+      for (const fn of h.events.get("session_start") ?? []) await fn({}, h.ctx);
+      for (const fn of h.events.get("turn_start") ?? []) await fn({}, h.ctx);
+
+      // hc wait finishes while child is still wrapping up (working)
+      for (const fn of h.events.get("tool_result") ?? []) {
+        await fn({ toolName: "bash", input: { command: "hc wait child-r" } }, h.ctx);
+      }
+      assert.ok(!calls.some((c) => c === "hc rm child-r"));
+
+      // Child transitions to done before turn_end; turn_end MUST NOT skip reaping
+      childStatus = "done";
+      for (const fn of h.events.get("turn_end") ?? []) await fn({}, h.ctx);
+      assert.ok(calls.some((c) => c === "hc rm child-r"));
     } finally {
       h.cleanup();
     }

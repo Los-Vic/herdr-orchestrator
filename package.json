@@ -1,6 +1,6 @@
 {
   "name": "herdr-orchestrator",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Herdr sub-agent orchestrator extension for Pi with split-pane layout, role guards, and model tier switching.",
   "type": "module",
   "license": "MIT",
