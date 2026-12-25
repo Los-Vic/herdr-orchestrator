@@ -59,6 +59,7 @@ const { stripShellDataPayloads } = await import("../src/guards.ts");
 const {
   attachSplitLayout,
   closeWorkerTerminal,
+  isChildAutoReapable,
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
@@ -1166,6 +1167,10 @@ describe("herdr_dispatch wait: true path", () => {
   function setupExtensionHarness(
     cwd: string,
     execHandler: (cmd: string, args: string[], opts?: { signal?: AbortSignal }) => Promise<{ code: number; stdout: string; stderr: string }>,
+    opts?: {
+      deferredReapDelaysMs?: readonly number[];
+      harnessOverride?: Record<string, unknown>;
+    },
   ) {
     const events = new Map<string, Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>>();
     let dispatchTool: { execute: Function; promptGuidelines: string[] } | undefined;
@@ -1200,42 +1205,48 @@ describe("herdr_dispatch wait: true path", () => {
     const agentDir = makeTempDir("herdr-ext-agent-");
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.HC_TERMINAL_ID = "parent-1";
+    const defaultHarness = {
+      layout: {
+        maxStackPanes: 3,
+        taskFileThreshold: 2500,
+        taskFileLineThreshold: 40,
+        defaultWaitTimeout: 600,
+        autoCloseOnDone: true,
+      },
+      tiers: {
+        plan: { provider: "mock", model: "mock-plan", thinking: "medium" },
+      },
+      roles: {
+        reviewer: {
+          tier: "plan",
+          terminal: "review",
+          placement: "bg",
+          writable: false,
+          singleton: true,
+          maxTurnsHint: 12,
+        },
+        scout: {
+          tier: "plan",
+          terminal: "scout",
+          placement: "bg",
+          writable: false,
+          singleton: false,
+          maxTurnsHint: 12,
+        },
+      },
+    };
     fs.writeFileSync(
       path.join(agentDir, "harness.json"),
-      JSON.stringify({
-        layout: {
-          maxStackPanes: 3,
-          taskFileThreshold: 2500,
-          taskFileLineThreshold: 40,
-          defaultWaitTimeout: 600,
-          autoCloseOnDone: true,
-        },
-        tiers: {
-          plan: { provider: "mock", model: "mock-plan", thinking: "medium" },
-        },
-        roles: {
-          reviewer: {
-            tier: "plan",
-            terminal: "review",
-            placement: "bg",
-            writable: false,
-            singleton: true,
-            maxTurnsHint: 12,
-          },
-          scout: {
-            tier: "plan",
-            terminal: "scout",
-            placement: "bg",
-            writable: false,
-            singleton: false,
-            maxTurnsHint: 12,
-          },
-        },
-      }),
+      JSON.stringify(opts?.harnessOverride ?? defaultHarness),
       "utf8",
     );
 
-    herdrOrchestrator(mockPi as never);
+    herdrOrchestrator(
+      mockPi as never,
+      opts?.deferredReapDelaysMs !== undefined
+        ? { deferredReapDelaysMs: opts.deferredReapDelaysMs }
+        : undefined,
+    );
 
     return {
       dispatchTool: dispatchTool!,
@@ -1243,6 +1254,9 @@ describe("herdr_dispatch wait: true path", () => {
       ctx,
       statusCalls,
       cleanup: () => {
+        for (const fn of events.get("session_shutdown") ?? []) {
+          fn({}, ctx);
+        }
         if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
         if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
@@ -1723,6 +1737,439 @@ describe("herdr_dispatch wait: true path", () => {
       h.cleanup();
     }
   });
+
+  it("reaps wrapping-up child via deferred background reaper after hc send and clears footer", async () => {
+    const cwd = makeTempDir("herdr-ext-deferred-");
+    const calls: string[] = [];
+    let childAlive = false;
+    let childStatus = "working";
+    let childTurn = 0;
+
+    const h = setupExtensionHarness(
+      cwd,
+      async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "get" && args[1] === "review") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          childAlive = true;
+          return { code: 0, stdout: JSON.stringify({ address: "child-wrap" }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+          return { code: 0, stdout: "ready", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return { code: 0, stdout: "sent", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+          // hc send wakes hc wait early while child is still streaming its closing sentence!
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              reason: "message",
+              from: "child-wrap",
+              status: "working",
+              turn: 0,
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              terminals: childAlive ? [{ address: "child-wrap" }] : [],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "child-wrap") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "child-wrap",
+              name: "review",
+              state: "live",
+              status: childStatus,
+              turn: childTurn,
+              labels: { "orchestrator.parent": "parent-1" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && (args[0] === "kill" || args[0] === "rm")) {
+          childAlive = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      { deferredReapDelaysMs: [20, 25, 30] },
+    );
+
+    try {
+      const res = await h.dispatchTool.execute(
+        "call-wrap",
+        { role: "reviewer", task: "review diff", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(res.details.status, "completed");
+      assert.equal(res.details.reportDeliveredViaHcSend, true);
+      // Child is still working at return time, so it must NOT be killed mid-turn
+      assert.equal(childAlive, true);
+      assert.equal(h.statusCalls[h.statusCalls.length - 1], "hc[review:working]");
+
+      // After first timer tick (~20ms), child finishes streaming closing output -> idle (turn: 1)
+      await new Promise((r) => setTimeout(r, 25));
+      childStatus = "idle";
+      childTurn = 1;
+
+      // Second timer tick reaps child-wrap and clears parent footer without any further parent turn
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(childAlive, false);
+      assert.ok(calls.includes("hc kill child-wrap"));
+      assert.ok(calls.includes("hc rm child-wrap"));
+      assert.equal(h.statusCalls[h.statusCalls.length - 1], undefined);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("reaps finished prior split worker before attaching next worker and updates pre-wait footer", async () => {
+    const cwd = makeTempDir("herdr-ext-seq-");
+    const calls: string[] = [];
+    const livePanes = new Map<string, string>([["parent-1", "p-parent"]]);
+    const termState = new Map<
+      string,
+      { name: string; status: string; turn: number; writable: string }
+    >();
+    let footerDuringImplWait: string | undefined;
+
+    const h = setupExtensionHarness(
+      cwd,
+      async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          for (const [addr, info] of termState.entries()) {
+            if (addr === target || info.name === target) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  address: addr,
+                  name: info.name,
+                  state: "live",
+                  status: info.status,
+                  turn: info.turn,
+                  labels: { "orchestrator.parent": "parent-1", writable: info.writable },
+                }),
+                stderr: "",
+              };
+            }
+          }
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const nameIdx = args.indexOf("--name");
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : "worker";
+          const addr = name === "review" ? "t-review" : "t-impl";
+          termState.set(addr, {
+            name,
+            status: "working",
+            turn: 0,
+            writable: name === "impl" ? "true" : "false",
+          });
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          const addr = args[1];
+          livePanes.set(addr, `p-${addr}`);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terminals = Array.from(livePanes.entries()).map(([terminal, pane]) => ({
+            terminal,
+            pane,
+          }));
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [{ id: "sp1", active: true, tabs: [{ id: "tb1", active: true, terminals }] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp1", tab: "tb1", focused_pane: "p-parent" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+          return { code: 0, stdout: "ready", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return { code: 0, stdout: "sent", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+          const addr = args[1];
+          if (addr === "t-review") {
+            // Wake early via hc send while review is still working
+            return {
+              code: 0,
+              stdout: JSON.stringify({ reason: "message", from: "t-review" }),
+              stderr: "",
+            };
+          }
+          // Capture parent footer while waiting on t-impl!
+          footerDuringImplWait = h.statusCalls[h.statusCalls.length - 1];
+          termState.get("t-impl")!.status = "done";
+          termState.get("t-impl")!.turn = 1;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ reason: "message", from: "t-impl" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              terminals: Array.from(termState.keys()).map((address) => ({ address })),
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "kill") {
+          const addr = args[1];
+          livePanes.delete(addr);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "rm") {
+          const addr = args[1];
+          termState.delete(addr);
+          livePanes.delete(addr);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      {
+        // Disable timer so we specifically verify synchronous pre-dispatch reap
+        deferredReapDelaysMs: [],
+        harnessOverride: {
+          layout: {
+            maxStackPanes: 3,
+            taskFileThreshold: 2500,
+            taskFileLineThreshold: 40,
+            defaultWaitTimeout: 600,
+            autoCloseOnDone: true,
+          },
+          tiers: {
+            plan: { provider: "mock", model: "mock-plan", thinking: "medium" },
+            fast: { provider: "mock", model: "mock-fast", thinking: "high" },
+          },
+          roles: {
+            reviewer: {
+              tier: "plan",
+              terminal: "review",
+              placement: "split",
+              writable: false,
+              singleton: true,
+            },
+            implementer: {
+              tier: "fast",
+              terminal: "impl",
+              placement: "split",
+              writable: true,
+              singleton: true,
+            },
+          },
+        },
+      },
+    );
+
+    try {
+      // Turn 1: reviewer wakes early via hc send while still working
+      const revRes = await h.dispatchTool.execute(
+        "call-rev",
+        { role: "reviewer", task: "review", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(revRes.details.layout, "split:right");
+      assert.ok(termState.has("t-review"));
+      assert.equal(h.statusCalls[h.statusCalls.length - 1], "hc[review:working]");
+
+      // While parent thinks, reviewer finishes its closing text and becomes idle (turn: 1)
+      termState.get("t-review")!.status = "idle";
+      termState.get("t-review")!.turn = 1;
+
+      // Turn 2: parent dispatches implementer — must reap t-review BEFORE attaching t-impl
+      const implRes = await h.dispatchTool.execute(
+        "call-impl",
+        { role: "implementer", task: "fix issues", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(implRes.details.layout, "split:right");
+      assert.ok(!calls.some((c) => c.includes("terminal.keep")));
+      assert.equal(footerDuringImplWait, "hc[impl:working]");
+      assert.equal(termState.size, 0);
+      assert.equal(h.statusCalls[h.statusCalls.length - 1], undefined);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("reaps prior wrapping-up worker mid-wait without killing in-flight worker", async () => {
+    const cwd = makeTempDir("herdr-ext-midwait-");
+    const termState = new Map<string, { name: string; status: string; turn: number }>();
+    let footerMidImplWait: string | undefined;
+
+    const h = setupExtensionHarness(
+      cwd,
+      async (cmd, args) => {
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          for (const [addr, info] of termState.entries()) {
+            if (addr === target || info.name === target) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  address: addr,
+                  name: info.name,
+                  state: "live",
+                  status: info.status,
+                  turn: info.turn,
+                  labels: { "orchestrator.parent": "parent-1" },
+                }),
+                stderr: "",
+              };
+            }
+          }
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const nameIdx = args.indexOf("--name");
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : "worker";
+          const addr = name === "review" ? "t-rev" : "t-imp";
+          termState.set(addr, { name, status: "working", turn: 0 });
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+          return { code: 0, stdout: "ready", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return { code: 0, stdout: "sent", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+          const addr = args[1];
+          if (addr === "t-rev") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ reason: "message", from: "t-rev" }),
+              stderr: "",
+            };
+          }
+          // While t-imp is blocked in hc wait, t-rev finishes wrapping up!
+          await new Promise((r) => setTimeout(r, 15));
+          termState.get("t-rev")!.status = "idle";
+          termState.get("t-rev")!.turn = 1;
+          await new Promise((r) => setTimeout(r, 55));
+          footerMidImplWait = h.statusCalls[h.statusCalls.length - 1];
+          assert.equal(termState.has("t-rev"), false);
+          assert.equal(termState.has("t-imp"), true);
+
+          termState.get("t-imp")!.status = "done";
+          termState.get("t-imp")!.turn = 1;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ reason: "message", from: "t-imp" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              terminals: Array.from(termState.keys()).map((address) => ({ address })),
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "rm") {
+          termState.delete(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      {
+        deferredReapDelaysMs: [20, 20, 20, 20],
+        harnessOverride: {
+          layout: {
+            maxStackPanes: 3,
+            taskFileThreshold: 2500,
+            taskFileLineThreshold: 40,
+            defaultWaitTimeout: 600,
+            autoCloseOnDone: true,
+          },
+          tiers: {
+            plan: { provider: "mock", model: "mock-plan", thinking: "medium" },
+          },
+          roles: {
+            reviewer: {
+              tier: "plan",
+              terminal: "review",
+              placement: "bg",
+              writable: false,
+              singleton: true,
+            },
+            implementer: {
+              tier: "plan",
+              terminal: "impl",
+              placement: "bg",
+              writable: true,
+              singleton: true,
+            },
+          },
+        },
+      },
+    );
+
+    try {
+      await h.dispatchTool.execute(
+        "call-rev-mw",
+        { role: "reviewer", task: "review", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      // Immediately start implementer while reviewer is STILL working
+      await h.dispatchTool.execute(
+        "call-imp-mw",
+        { role: "implementer", task: "implement", wait: true },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(footerMidImplWait, "hc[impl:working]");
+      assert.equal(termState.size, 0);
+      assert.equal(h.statusCalls[h.statusCalls.length - 1], undefined);
+    } finally {
+      h.cleanup();
+    }
+  });
 });
 
 describe("stripShellDataPayloads", () => {
@@ -2072,6 +2519,89 @@ describe("attachSplitLayout", () => {
     assert.equal(layout, "split:right");
     assert.ok(calls.includes("herdr-app do pane.focus --terminal child-f"));
   });
+
+  it("proactively reclaims finished sibling child panes below maxStackPanes while preserving excluded siblings", async () => {
+    const calls: string[] = [];
+    let sibAlive = true;
+    let adopted = false;
+
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          const terms = [{ terminal: "parent-1", pane: "p-parent" }];
+          if (sibAlive) terms.push({ terminal: "sib-done", pane: "p-sib-done" });
+          if (adopted) terms.push({ terminal: "child-new", pane: "p-child-new" });
+          return { code: 0, stdout: makeLsJson("sp1", "tb1", terms), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ space: "sp1", tab: "tb1", focused_pane: "p-sib-done" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "sib-done") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "sib-done",
+              name: "review",
+              state: "live",
+              status: "idle",
+              turn: 1,
+              labels: { "orchestrator.parent": "parent-1" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "kill" && args[1] === "sib-done") {
+          sibAlive = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "terminal.keep") {
+          adopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "label") {
+          adopted = true;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    // When excluded (e.g., being reused concurrently), sib-done must NOT be killed
+    const preservedLayout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(3),
+      "parent-1",
+      "child-new",
+      "split",
+      false,
+      { excludeAddresses: new Set(["sib-done"]) },
+    );
+    assert.equal(preservedLayout, "split:down");
+    assert.equal(sibAlive, true);
+    assert.ok(!calls.includes("hc kill sib-done"));
+
+    // Without exclusion and with autoCloseOnDone=true, sib-done is reclaimed and focus restores to p-parent
+    adopted = false;
+    calls.length = 0;
+    const reclaimedLayout = await attachSplitLayout(
+      mockPi as never,
+      makeLayoutConfig(3),
+      "parent-1",
+      "child-new",
+      "split",
+      false,
+    );
+    assert.equal(reclaimedLayout, "split:right");
+    assert.equal(sibAlive, false);
+    assert.ok(calls.includes("hc kill sib-done"));
+    assert.ok(calls.includes("hc rm sib-done"));
+    assert.ok(calls.includes("herdr-app do pane.focus --pane p-parent"));
+  });
 });
 
 describe("reapFinishedWorkers and closeWorkerTerminal", () => {
@@ -2254,5 +2784,96 @@ describe("reapFinishedWorkers and closeWorkerTerminal", () => {
     assert.ok(calls.includes("hc rm c1"));
     assert.ok(!calls.some((c) => c.includes("pane.close")));
     assert.ok(calls.includes("herdr-app do pane.focus --pane p-parent"));
+  });
+
+  it("respects excludeAddresses and minTurnByAddress for reused workers", async () => {
+    assert.equal(
+      isChildAutoReapable(
+        {
+          address: "c1",
+          name: "impl",
+          parent: "parent-1",
+          state: "live",
+          agentStatus: "idle",
+          turn: 1,
+          labels: {},
+        },
+        true,
+        1,
+      ),
+      false,
+    );
+    assert.equal(
+      isChildAutoReapable(
+        {
+          address: "c1",
+          name: "impl",
+          parent: "parent-1",
+          state: "live",
+          agentStatus: "idle",
+          turn: 2,
+          labels: {},
+        },
+        true,
+        1,
+      ),
+      true,
+    );
+
+    let c1Turn = 1;
+    let c1Killed = false;
+    const mockPi = {
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ terminals: [{ address: "c1" }] }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "c1") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "c1",
+              name: "impl",
+              state: "live",
+              status: "idle",
+              turn: c1Turn,
+              labels: { "orchestrator.parent": "parent-1" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app") return { code: 1, stdout: "", stderr: "" };
+        if (cmd === "hc" && args[0] === "kill" && args[1] === "c1") {
+          c1Killed = true;
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    // Protected by minTurn=1 (reused worker hasn't finished turn 2 yet)
+    const r1 = await reapFinishedWorkers(mockPi as never, "parent-1", true, {
+      minTurnByAddress: new Map([["c1", 1]]),
+    });
+    assert.deepEqual(r1, []);
+    assert.equal(c1Killed, false);
+
+    // Once turn advances to 2, excluded address still skips it
+    c1Turn = 2;
+    const r2 = await reapFinishedWorkers(mockPi as never, "parent-1", true, {
+      excludeAddresses: new Set(["c1"]),
+      minTurnByAddress: new Map([["c1", 1]]),
+    });
+    assert.deepEqual(r2, []);
+    assert.equal(c1Killed, false);
+
+    // Without exclusion at turn=2, it is reaped
+    const r3 = await reapFinishedWorkers(mockPi as never, "parent-1", true, {
+      minTurnByAddress: new Map([["c1", 1]]),
+    });
+    assert.deepEqual(r3, ["impl"]);
+    assert.equal(c1Killed, true);
   });
 });

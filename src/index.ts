@@ -30,36 +30,71 @@ import {
 
 const TERMINAL_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 
+export const DEFAULT_DEFERRED_REAP_DELAYS_MS: readonly number[] = [
+  1500, 2500, 4000, 6000, 10000, 15000, 20000, 30000, 30000,
+];
+
+export interface HerdrOrchestratorOptions {
+  deferredReapDelaysMs?: readonly number[];
+}
+
+interface FooterStatusTracker {
+  seq: number;
+}
+
+function safeSetFooterStatus(ctx: ExtensionContext, text: string | undefined): void {
+  if (!ctx.hasUI) return;
+  try {
+    ctx.ui.setStatus("herdr", text);
+  } catch {
+    // Ignore UI status updates after context teardown
+  }
+}
+
 async function refreshFooterStatus(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   currentRole: string | null,
   preloadedChildren?: TerminalDetail[],
+  tracker?: FooterStatusTracker,
 ): Promise<void> {
   if (!ctx.hasUI) return;
 
   if (currentRole) {
-    ctx.ui.setStatus("herdr", `role:${currentRole}`);
+    if (tracker) tracker.seq += 1;
+    safeSetFooterStatus(ctx, `role:${currentRole}`);
     return;
   }
 
   const parentAddress = process.env.HC_TERMINAL_ID;
   if (!parentAddress) {
-    ctx.ui.setStatus("herdr", undefined);
+    if (tracker) tracker.seq += 1;
+    safeSetFooterStatus(ctx, undefined);
     return;
   }
 
-  const children = preloadedChildren ?? (await listChildTerminals(pi, parentAddress, false));
+  let children: TerminalDetail[];
+  if (preloadedChildren !== undefined) {
+    if (tracker) tracker.seq += 1;
+    children = preloadedChildren;
+  } else {
+    const reqSeq = tracker ? ++tracker.seq : 0;
+    children = await listChildTerminals(pi, parentAddress, false);
+    if (tracker && reqSeq !== tracker.seq) {
+      return;
+    }
+  }
+
   const liveChildren = children.filter((c) => c.state === "live");
   if (liveChildren.length === 0) {
-    ctx.ui.setStatus("herdr", undefined);
+    safeSetFooterStatus(ctx, undefined);
     return;
   }
 
   const summary = liveChildren
     .map((c) => `${c.name ?? c.address}:${c.agentStatus ?? "idle"}`)
     .join(" ");
-  ctx.ui.setStatus("herdr", `hc[${summary}]`);
+  safeSetFooterStatus(ctx, `hc[${summary}]`);
 }
 
 export function buildDispatchPayload(
@@ -83,7 +118,9 @@ export function buildDispatchPayload(
   }
   const hasSendHint = /\bhc\s+send\b/.test(rawTask);
   if (!hasSendHint) {
-    parts.push(`完成或受阻时请使用 \`hc send ${parentAddress} -- "<精炼摘要>"\` 向父终端回报。`);
+    parts.push(
+      `完成或受阻时请使用 \`hc send ${parentAddress} -- "<精炼摘要>"\` 向父终端回报，回报后直接用一句话简短结束当前回合，无需在本地终端重复长篇输出。`,
+    );
   }
   const fullTask = parts.join("\n\n");
 
@@ -106,7 +143,7 @@ export function buildDispatchPayload(
 
   const compactMessage =
     `请先用 read 工具完整读取任务单 "${normalizedPath}" 并严格按要求执行。` +
-    `完成或受阻时必须用 hc send ${parentAddress} -- "<精炼摘要>" 向父终端回报。`;
+    `完成或受阻时必须用 hc send ${parentAddress} -- "<精炼摘要>" 向父终端回报，回报后直接用一句话简短结束当前回合，无需在本地终端重复长篇输出。`;
   return { messageToSend: compactMessage, taskFile: normalizedPath };
 }
 
@@ -244,9 +281,15 @@ function parseWaitResult(
   return { waitResult, reason };
 }
 
-export default function herdrOrchestrator(pi: ExtensionAPI): void {
+export default function herdrOrchestrator(
+  pi: ExtensionAPI,
+  options?: HerdrOrchestratorOptions,
+): void {
   if (!process.env.PYTHONUTF8) process.env.PYTHONUTF8 = "1";
   if (!process.env.PYTHONIOENCODING) process.env.PYTHONIOENCODING = "utf-8";
+
+  const deferredReapDelaysMs = options?.deferredReapDelaysMs ?? DEFAULT_DEFERRED_REAP_DELAYS_MS;
+  const footerTracker: FooterStatusTracker = { seq: 0 };
 
   pi.registerFlag("role", {
     description: "Active sub-agent role ID managed by herdr-orchestrator",
@@ -258,21 +301,47 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
 
   let hasKnownChildren = false;
   let reapedInCurrentTurn = false;
+  let sessionGeneration = 0;
+  let deferredReapTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredReapAttempt = 0;
+  const inFlightAddresses = new Set<string>();
+  const minTurnByAddress = new Map<string, number>();
+  let reapQueue: Promise<void> = Promise.resolve();
+
+  const clearDeferredReap = (): void => {
+    if (deferredReapTimer !== null) {
+      clearTimeout(deferredReapTimer);
+      deferredReapTimer = null;
+    }
+    deferredReapAttempt = 0;
+  };
+
+  pi.on("session_shutdown", () => {
+    sessionGeneration += 1;
+    clearDeferredReap();
+    inFlightAddresses.clear();
+    minTurnByAddress.clear();
+  });
 
   pi.on("session_start", async (_event, ctx) => {
+    sessionGeneration += 1;
+    clearDeferredReap();
+    inFlightAddresses.clear();
+    minTurnByAddress.clear();
+
     if (currentRole) {
-      await refreshFooterStatus(pi, ctx, currentRole);
+      await refreshFooterStatus(pi, ctx, currentRole, undefined, footerTracker);
       return;
     }
     const parentAddress = process.env.HC_TERMINAL_ID;
     if (!parentAddress) {
       hasKnownChildren = false;
-      await refreshFooterStatus(pi, ctx, null, []);
+      await refreshFooterStatus(pi, ctx, null, [], footerTracker);
       return;
     }
     const children = await listChildTerminals(pi, parentAddress, true);
     hasKnownChildren = children.length > 0;
-    await refreshFooterStatus(pi, ctx, null, children);
+    await refreshFooterStatus(pi, ctx, null, children, footerTracker);
   });
 
   // Register dynamic tier switch commands (/plan, /deep, /exec, etc.)
@@ -318,22 +387,109 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
 
   registerRolesCommand(pi);
 
-  const autoReapIfNeeded = async (ctx: ExtensionContext): Promise<TerminalDetail[] | null> => {
-    const parentAddress = process.env.HC_TERMINAL_ID;
-    if (!parentAddress) {
-      hasKnownChildren = false;
-      return null;
+  const runSerializedReap = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = reapQueue.then(fn, fn);
+    reapQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  function scheduleDeferredReap(ctx: ExtensionContext, resetAttempt: boolean): void {
+    if (deferredReapDelaysMs.length === 0) return;
+    if (resetAttempt) {
+      if (deferredReapTimer !== null) {
+        clearTimeout(deferredReapTimer);
+        deferredReapTimer = null;
+      }
+      deferredReapAttempt = 0;
+    } else if (deferredReapTimer !== null) {
+      return;
     }
-    let autoCloseOnDone = true;
-    try {
-      autoCloseOnDone = loadHarnessConfig(ctx.cwd).layout.autoCloseOnDone;
-    } catch {
-      autoCloseOnDone = true;
+
+    if (deferredReapAttempt >= deferredReapDelaysMs.length) {
+      deferredReapTimer = null;
+      return;
     }
-    await reapFinishedWorkers(pi, parentAddress, autoCloseOnDone);
-    const remaining = await listChildTerminals(pi, parentAddress, true);
-    hasKnownChildren = remaining.length > 0;
-    return remaining;
+
+    const delay = Math.max(1, Math.floor(deferredReapDelaysMs[deferredReapAttempt]));
+    deferredReapAttempt += 1;
+    const gen = sessionGeneration;
+
+    const timer = setTimeout(() => {
+      deferredReapTimer = null;
+      if (gen !== sessionGeneration) return;
+      void (async () => {
+        try {
+          const remaining = await autoReapIfNeeded(ctx, undefined, true);
+          if (gen !== sessionGeneration) return;
+          await refreshFooterStatus(pi, ctx, null, remaining ?? undefined, footerTracker);
+        } catch {
+          // Ignore transient CLI errors during background reap
+        }
+      })();
+    }, delay);
+    timer.unref?.();
+    deferredReapTimer = timer;
+  }
+
+  const autoReapIfNeeded = (
+    ctx: ExtensionContext,
+    extraExclude?: ReadonlySet<string>,
+    fromTimer = false,
+  ): Promise<TerminalDetail[] | null> => {
+    return runSerializedReap(async () => {
+      const parentAddress = process.env.HC_TERMINAL_ID;
+      if (!parentAddress) {
+        hasKnownChildren = false;
+        minTurnByAddress.clear();
+        clearDeferredReap();
+        return null;
+      }
+      let autoCloseOnDone = true;
+      try {
+        autoCloseOnDone = loadHarnessConfig(ctx.cwd).layout.autoCloseOnDone;
+      } catch {
+        autoCloseOnDone = true;
+      }
+
+      const excludeAddresses = new Set<string>(inFlightAddresses);
+      if (extraExclude) {
+        for (const addr of extraExclude) excludeAddresses.add(addr);
+      }
+
+      await reapFinishedWorkers(pi, parentAddress, autoCloseOnDone, {
+        excludeAddresses,
+        minTurnByAddress,
+      });
+      const remaining = await listChildTerminals(pi, parentAddress, true);
+      const liveAddresses = new Set(
+        remaining.filter((c) => c.state === "live").map((c) => c.address),
+      );
+      for (const addr of minTurnByAddress.keys()) {
+        if (!liveAddresses.has(addr)) {
+          minTurnByAddress.delete(addr);
+        }
+      }
+      hasKnownChildren = remaining.length > 0;
+
+      const shouldScheduleDeferred =
+        autoCloseOnDone &&
+        remaining.some(
+          (c) =>
+            !excludeAddresses.has(c.address) &&
+            c.agentStatus !== "blocked" &&
+            c.agentStatus !== "error",
+        );
+      if (shouldScheduleDeferred) {
+        scheduleDeferredReap(ctx, !fromTimer);
+      } else {
+        clearDeferredReap();
+      }
+
+      return remaining;
+    });
   };
 
   pi.on("turn_start", () => {
@@ -345,7 +501,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     const cmd = typeof event.input?.command === "string" ? event.input.command : "";
     if (!/\bhc\s+wait\b/.test(cmd)) return;
     const remaining = await autoReapIfNeeded(ctx);
-    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined, footerTracker);
     reapedInCurrentTurn = remaining !== null && remaining.length === 0;
   });
 
@@ -356,7 +512,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
     }
     if (!hasKnownChildren) return;
     const remaining = await autoReapIfNeeded(ctx);
-    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+    await refreshFooterStatus(pi, ctx, null, remaining ?? undefined, footerTracker);
   });
 
   pi.registerTool({
@@ -598,6 +754,25 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         }
       }
 
+      const callProtectedAddresses = new Set<string>();
+      const registerInFlight = (address: string, initialTurn: number) => {
+        callProtectedAddresses.add(address);
+        inFlightAddresses.add(address);
+        minTurnByAddress.set(address, initialTurn);
+      };
+      const releaseCallProtected = () => {
+        for (const addr of callProtectedAddresses) {
+          inFlightAddresses.delete(addr);
+        }
+        callProtectedAddresses.clear();
+      };
+
+      for (const item of prepared) {
+        if (item.reuse && item.existing && item.existing.state === "live") {
+          registerInFlight(item.existing.address, item.existing.turn);
+        }
+      }
+
       type DispatchedWorker = {
         role: string;
         termName: string;
@@ -633,6 +808,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
               existing.address,
               item.roleSpec.placement,
               focusChild,
+              { excludeAddresses: inFlightAddresses, minTurnByAddress },
             );
             const { messageToSend, taskFile } = buildDispatchPayload(
               ctx.cwd,
@@ -672,8 +848,10 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           const tabCtx = await getTabPaneContext(pi, parentAddress);
           const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
           await closeWorkerTerminal(pi, existing, oldPane);
+          minTurnByAddress.delete(existing.address);
         } else if (existing) {
           await pi.exec("hc", ["rm", existing.address], { timeout: 2000 });
+          minTurnByAddress.delete(existing.address);
         }
 
         const piArgs: string[] = [
@@ -743,6 +921,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           const created = await getTerminal(pi, item.termName, 2000);
           if (created) childAddress = created.address;
         }
+        registerInFlight(childAddress, 0);
 
         const layout = await attachSplitLayout(
           pi,
@@ -751,6 +930,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           childAddress,
           item.roleSpec.placement,
           focusChild,
+          { excludeAddresses: inFlightAddresses, minTurnByAddress },
         );
 
         onUpdate?.({
@@ -801,12 +981,6 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         };
       };
 
-      const dispatched = isBatchMode
-        ? await Promise.all(prepared.map((item) => launchOne(item)))
-        : [await launchOne(prepared[0])];
-
-      hasKnownChildren = true;
-
       const formatWorkerDetails = (
         w: DispatchedWorker,
         status: "dispatched" | "completed" | "timeout" | "aborted",
@@ -836,233 +1010,254 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
         return base;
       };
 
-      const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
-      if (!shouldWait) {
-        await refreshFooterStatus(pi, ctx, null);
-        if (!isBatchMode) {
-          const details = formatWorkerDetails(dispatched[0], "dispatched");
+      try {
+        if (hasKnownChildren) {
+          const remainingBefore = await autoReapIfNeeded(ctx, callProtectedAddresses);
+          await refreshFooterStatus(pi, ctx, null, remainingBefore ?? undefined, footerTracker);
+        }
+
+        const dispatched = isBatchMode
+          ? await Promise.all(prepared.map((item) => launchOne(item)))
+          : [await launchOne(prepared[0])];
+
+        hasKnownChildren = true;
+        reapedInCurrentTurn = false;
+
+        const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
+        if (!shouldWait) {
+          releaseCallProtected();
+          await refreshFooterStatus(pi, ctx, null, undefined, footerTracker);
+          if (!isBatchMode) {
+            const details = formatWorkerDetails(dispatched[0], "dispatched");
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+              details,
+            };
+          }
+          const details: Record<string, unknown> = {
+            status: "dispatched",
+            workers: dispatched.map((w) => formatWorkerDetails(w, "dispatched")),
+          };
           return {
             content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
             details,
           };
         }
-        const details: Record<string, unknown> = {
-          status: "dispatched",
-          workers: dispatched.map((w) => formatWorkerDetails(w, "dispatched")),
-        };
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
-          details,
-        };
-      }
 
-      const rawWaitTimeout =
-        typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
-          ? params.waitTimeout
-          : Math.max(...dispatched.map((w) => w.waitTimeoutDefault));
-      const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
-      const deadline = Date.now() + waitSec * 1000;
+        await refreshFooterStatus(pi, ctx, null, undefined, footerTracker);
 
-      onUpdate?.({
-        content: [
-          {
-            type: "text",
-            text:
-              dispatched.length === 1
-                ? `Waiting for ${dispatched[0].termName} (${dispatched[0].childAddress}) up to ${waitSec}s...`
-                : `Waiting for ${dispatched.length} workers (${dispatched.map((w) => w.termName).join(", ")}) up to ${waitSec}s...`,
-          },
-        ],
-        details: {
-          phase: "wait-done",
-          terminals: dispatched.map((w) => ({
-            role: w.role,
-            terminal: w.termName,
-            address: w.childAddress,
-          })),
-          waitTimeout: waitSec,
-        },
-      });
+        const rawWaitTimeout =
+          typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
+            ? params.waitTimeout
+            : Math.max(...dispatched.map((w) => w.waitTimeoutDefault));
+        const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
+        const deadline = Date.now() + waitSec * 1000;
 
-      const pending = new Map<string, DispatchedWorker>(
-        dispatched.map((w) => [w.childAddress, w]),
-      );
-      const abortNote =
-        "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.";
-
-      const settleWorkerFromStatus = async (
-        worker: DispatchedWorker,
-        waitResult: Record<string, unknown>,
-      ) => {
-        worker.status = "completed";
-        worker.reportDeliveredViaHcSend = false;
-        worker.waitResult = waitResult;
-        worker.tailOutput = (await readTerminalOutput(pi, worker.childAddress, 120)) ?? undefined;
-        pending.delete(worker.childAddress);
-      };
-
-      const checkOtherPendingFinished = async (skipAddr?: string) => {
-        const candidates = Array.from(pending.values()).filter((w) => w.childAddress !== skipAddr);
-        for (const w of candidates) {
-          const detail = await getTerminal(pi, w.childAddress, 2000);
-          if (isWorkerFinished(detail, w.initialTurn)) {
-            await settleWorkerFromStatus(w, {
-              reason: detail?.agentStatus ?? "done",
-              observedWhileWaiting: true,
-            });
-          }
-        }
-      };
-
-      while (pending.size > 0) {
-        if (signal?.aborted) {
-          for (const w of pending.values()) {
-            w.status = "aborted";
-            w.reportDeliveredViaHcSend = false;
-            w.waitResult = { reason: "aborted", note: abortNote };
-          }
-          pending.clear();
-          break;
-        }
-
-        const remMs = deadline - Date.now();
-        if (remMs <= 0) {
-          for (const w of pending.values()) {
-            w.status = "timeout";
-            w.reportDeliveredViaHcSend = false;
-            w.waitResult = { reason: "timeout" };
-          }
-          pending.clear();
-          break;
-        }
-
-        const targetAddr = pending.keys().next().value as string;
-        const targetWorker = pending.get(targetAddr)!;
-        const remSec = Math.max(1, Math.ceil(remMs / 1000));
-        const iterStart = Date.now();
-        const pendingBefore = pending.size;
-
-        let waitResult: Record<string, unknown>;
-        let reason: string;
-        try {
-          const waitRes = await pi.exec(
-            "hc",
-            ["wait", targetAddr, "--timeout", String(remSec), "--json"],
+        onUpdate?.({
+          content: [
             {
-              cwd: ctx.cwd,
-              timeout: (remSec + 15) * 1000,
-              signal,
+              type: "text",
+              text:
+                dispatched.length === 1
+                  ? `Waiting for ${dispatched[0].termName} (${dispatched[0].childAddress}) up to ${waitSec}s...`
+                  : `Waiting for ${dispatched.length} workers (${dispatched.map((w) => w.termName).join(", ")}) up to ${waitSec}s...`,
             },
-          );
-          const parsed = parseWaitResult(
-            waitRes.stdout ?? "",
-            waitRes.code,
-            waitRes.stderr ?? "",
-            Boolean(signal?.aborted),
-          );
-          waitResult = parsed.waitResult;
-          reason = parsed.reason;
-        } catch {
-          for (const w of pending.values()) {
-            w.status = "aborted";
-            w.reportDeliveredViaHcSend = false;
-            w.waitResult = { reason: "aborted", note: abortNote };
-          }
-          pending.clear();
-          break;
-        }
+          ],
+          details: {
+            phase: "wait-done",
+            terminals: dispatched.map((w) => ({
+              role: w.role,
+              terminal: w.termName,
+              address: w.childAddress,
+            })),
+            waitTimeout: waitSec,
+          },
+        });
 
-        if (reason === "aborted") {
-          for (const w of pending.values()) {
-            w.status = "aborted";
-            w.reportDeliveredViaHcSend = false;
-            w.waitResult = { ...waitResult, reason: "aborted", note: abortNote };
-          }
-          pending.clear();
-          break;
-        }
+        const pending = new Map<string, DispatchedWorker>(
+          dispatched.map((w) => [w.childAddress, w]),
+        );
+        const abortNote =
+          "Wait cancelled by user; sub-agent may still be running. Use `hc wait` or `/workers` to manage it.";
 
-        if (reason === "timeout") {
-          for (const w of pending.values()) {
-            w.status = "timeout";
-            w.reportDeliveredViaHcSend = false;
-            w.waitResult = waitResult;
-          }
-          pending.clear();
-          break;
-        }
+        const settleWorkerFromStatus = async (
+          worker: DispatchedWorker,
+          waitResult: Record<string, unknown>,
+        ) => {
+          worker.status = "completed";
+          worker.reportDeliveredViaHcSend = false;
+          worker.waitResult = waitResult;
+          worker.tailOutput = (await readTerminalOutput(pi, worker.childAddress, 120)) ?? undefined;
+          pending.delete(worker.childAddress);
+        };
 
-        if (reason === "message") {
-          const from = typeof waitResult.from === "string" ? waitResult.from : undefined;
-          let matched: DispatchedWorker | undefined;
-          if (from) {
-            matched =
-              pending.get(from) ??
-              Array.from(pending.values()).find((w) => w.termName === from);
+        const checkOtherPendingFinished = async (skipAddr?: string) => {
+          const candidates = Array.from(pending.values()).filter((w) => w.childAddress !== skipAddr);
+          for (const w of candidates) {
+            const detail = await getTerminal(pi, w.childAddress, 2000);
+            if (isWorkerFinished(detail, w.initialTurn)) {
+              await settleWorkerFromStatus(w, {
+                reason: detail?.agentStatus ?? "done",
+                observedWhileWaiting: true,
+              });
+            }
+          }
+        };
+
+        while (pending.size > 0) {
+          if (signal?.aborted) {
+            for (const w of pending.values()) {
+              w.status = "aborted";
+              w.reportDeliveredViaHcSend = false;
+              w.waitResult = { reason: "aborted", note: abortNote };
+            }
+            pending.clear();
+            break;
           }
 
-          if (matched) {
-            matched.status = "completed";
-            matched.reportDeliveredViaHcSend = true;
-            matched.waitResult = waitResult;
-            pending.delete(matched.childAddress);
-          } else if (!from && dispatched.length === 1 && pending.has(targetAddr)) {
-            targetWorker.status = "completed";
-            targetWorker.reportDeliveredViaHcSend = true;
-            targetWorker.waitResult = waitResult;
-            pending.delete(targetAddr);
+          const remMs = deadline - Date.now();
+          if (remMs <= 0) {
+            for (const w of pending.values()) {
+              w.status = "timeout";
+              w.reportDeliveredViaHcSend = false;
+              w.waitResult = { reason: "timeout" };
+            }
+            pending.clear();
+            break;
+          }
+
+          const targetAddr = pending.keys().next().value as string;
+          const targetWorker = pending.get(targetAddr)!;
+          const remSec = Math.max(1, Math.ceil(remMs / 1000));
+          const iterStart = Date.now();
+          const pendingBefore = pending.size;
+
+          let waitResult: Record<string, unknown>;
+          let reason: string;
+          try {
+            const waitRes = await pi.exec(
+              "hc",
+              ["wait", targetAddr, "--timeout", String(remSec), "--json"],
+              {
+                cwd: ctx.cwd,
+                timeout: (remSec + 15) * 1000,
+                signal,
+              },
+            );
+            const parsed = parseWaitResult(
+              waitRes.stdout ?? "",
+              waitRes.code,
+              waitRes.stderr ?? "",
+              Boolean(signal?.aborted),
+            );
+            waitResult = parsed.waitResult;
+            reason = parsed.reason;
+          } catch {
+            for (const w of pending.values()) {
+              w.status = "aborted";
+              w.reportDeliveredViaHcSend = false;
+              w.waitResult = { reason: "aborted", note: abortNote };
+            }
+            pending.clear();
+            break;
+          }
+
+          if (reason === "aborted") {
+            for (const w of pending.values()) {
+              w.status = "aborted";
+              w.reportDeliveredViaHcSend = false;
+              w.waitResult = { ...waitResult, reason: "aborted", note: abortNote };
+            }
+            pending.clear();
+            break;
+          }
+
+          if (reason === "timeout") {
+            for (const w of pending.values()) {
+              w.status = "timeout";
+              w.reportDeliveredViaHcSend = false;
+              w.waitResult = waitResult;
+            }
+            pending.clear();
+            break;
+          }
+
+          if (reason === "message") {
+            const from = typeof waitResult.from === "string" ? waitResult.from : undefined;
+            let matched: DispatchedWorker | undefined;
+            if (from) {
+              matched =
+                pending.get(from) ??
+                Array.from(pending.values()).find((w) => w.termName === from);
+            }
+
+            if (matched) {
+              matched.status = "completed";
+              matched.reportDeliveredViaHcSend = true;
+              matched.waitResult = waitResult;
+              pending.delete(matched.childAddress);
+            } else if (!from && dispatched.length === 1 && pending.has(targetAddr)) {
+              targetWorker.status = "completed";
+              targetWorker.reportDeliveredViaHcSend = true;
+              targetWorker.waitResult = waitResult;
+              pending.delete(targetAddr);
+            } else {
+              await checkOtherPendingFinished();
+            }
           } else {
-            await checkOtherPendingFinished();
-          }
-        } else {
-          await settleWorkerFromStatus(targetWorker, waitResult);
-          await checkOtherPendingFinished(targetAddr);
-        }
-
-        if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
-          const detail = await getTerminal(pi, targetAddr, 2000);
-          if (isWorkerFinished(detail, targetWorker.initialTurn)) {
             await settleWorkerFromStatus(targetWorker, waitResult);
-          } else {
-            await sleep(200);
+            await checkOtherPendingFinished(targetAddr);
+          }
+
+          if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
+            const detail = await getTerminal(pi, targetAddr, 2000);
+            if (isWorkerFinished(detail, targetWorker.initialTurn)) {
+              await settleWorkerFromStatus(targetWorker, waitResult);
+            } else {
+              await sleep(200);
+            }
           }
         }
-      }
 
-      const anyCompleted = dispatched.some((w) => w.status === "completed");
-      let remaining: TerminalDetail[] | null = null;
-      if (anyCompleted) {
-        remaining = await autoReapIfNeeded(ctx);
-        reapedInCurrentTurn = remaining !== null && remaining.length === 0;
-      }
+        releaseCallProtected();
 
-      await refreshFooterStatus(pi, ctx, null, remaining ?? undefined);
+        const anyCompleted = dispatched.some((w) => w.status === "completed");
+        let remaining: TerminalDetail[] | null = null;
+        if (anyCompleted) {
+          remaining = await autoReapIfNeeded(ctx);
+          reapedInCurrentTurn = remaining !== null && remaining.length === 0;
+        }
 
-      const overallStatus: "completed" | "timeout" | "aborted" = dispatched.some(
-        (w) => w.status === "aborted",
-      )
-        ? "aborted"
-        : dispatched.some((w) => w.status === "timeout")
-          ? "timeout"
-          : "completed";
+        await refreshFooterStatus(pi, ctx, null, remaining ?? undefined, footerTracker);
 
-      if (!isBatchMode) {
-        const w = dispatched[0];
-        const details = formatWorkerDetails(w, w.status ?? overallStatus);
+        const overallStatus: "completed" | "timeout" | "aborted" = dispatched.some(
+          (w) => w.status === "aborted",
+        )
+          ? "aborted"
+          : dispatched.some((w) => w.status === "timeout")
+            ? "timeout"
+            : "completed";
+
+        if (!isBatchMode) {
+          const w = dispatched[0];
+          const details = formatWorkerDetails(w, w.status ?? overallStatus);
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
+            details,
+          };
+        }
+
+        const details: Record<string, unknown> = {
+          status: overallStatus,
+          workers: dispatched.map((w) => formatWorkerDetails(w, w.status ?? overallStatus)),
+        };
         return {
           content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
           details,
         };
+      } finally {
+        releaseCallProtected();
       }
-
-      const details: Record<string, unknown> = {
-        status: overallStatus,
-        workers: dispatched.map((w) => formatWorkerDetails(w, w.status ?? overallStatus)),
-      };
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(details, null, 2) }],
-        details,
-      };
     },
   });
 
@@ -1084,7 +1279,7 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
       const tabCtx = await getTabPaneContext(pi, parentAddress);
 
       if (action === "status" || action === "ls") {
-        await refreshFooterStatus(pi, ctx, null);
+        await refreshFooterStatus(pi, ctx, null, children, footerTracker);
         if (children.length === 0) {
           ctx.ui.notify("当前无活跃或残留的子终端。", "info");
           return;
@@ -1123,13 +1318,17 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           const paneId = tabCtx?.allPaneByTerminal.get(c.address);
           if (paneId) closedPaneIds.add(paneId);
           await closeWorkerTerminal(pi, c, paneId);
+          minTurnByAddress.delete(c.address);
         }
         if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
             timeout: 2000,
           });
         }
-        await refreshFooterStatus(pi, ctx, null);
+        const remaining = await listChildTerminals(pi, parentAddress, true);
+        hasKnownChildren = remaining.length > 0;
+        if (!hasKnownChildren) clearDeferredReap();
+        await refreshFooterStatus(pi, ctx, null, remaining, footerTracker);
         ctx.ui.notify(
           `已清理 ${candidates.length} 个子终端: ${candidates.map((c) => c.name ?? c.address).join(", ")}`,
           "info",
@@ -1158,13 +1357,17 @@ export default function herdrOrchestrator(pi: ExtensionAPI): void {
           const paneId = tabCtx?.allPaneByTerminal.get(c.address);
           if (paneId) closedPaneIds.add(paneId);
           await closeWorkerTerminal(pi, c, paneId);
+          minTurnByAddress.delete(c.address);
         }
         if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
             timeout: 2000,
           });
         }
-        await refreshFooterStatus(pi, ctx, null);
+        const remaining = await listChildTerminals(pi, parentAddress, true);
+        hasKnownChildren = remaining.length > 0;
+        if (!hasKnownChildren) clearDeferredReap();
+        await refreshFooterStatus(pi, ctx, null, remaining, footerTracker);
         ctx.ui.notify(
           `已终止并移除: ${targets.map((c) => c.name ?? c.address).join(", ")}`,
           "info",

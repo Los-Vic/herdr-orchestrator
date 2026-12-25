@@ -34,7 +34,7 @@
 pi install git:github.com/Los-Vic/herdr-orchestrator
 
 # 锁定到指定版本 tag
-pi install git:github.com/Los-Vic/herdr-orchestrator@v0.4.0
+pi install git:github.com/Los-Vic/herdr-orchestrator@v0.4.1
 ```
 
 临时试用（不写入配置）：

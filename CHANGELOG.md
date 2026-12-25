@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-25
+
+- Added a serialized background deferred reaper (`DEFAULT_DEFERRED_REAP_DELAYS_MS`) so sub-agents that report early via `hc send` (`reason: "message"`) while still streaming their closing turn are automatically closed and removed from the parent footer as soon as their turn settles, without killing them mid-turn.
+- Added pre-dispatch reaping and pre-wait footer status refresh in `herdr_dispatch`, plus proactive finished-sibling reclamation in `attachSplitLayout` (even below `maxStackPanes`), preventing new split workers from stacking below already-completed panes or leaving stale `hc[...:working]` entries in the parent status bar.
+- Added `inFlightAddresses` and `minTurnByAddress` protection (`isChildAutoReapable` / `ReapWorkersOptions`) so reused or concurrently launching workers are never prematurely reaped before completing their newly dispatched turn, and cleaned up background timers on `session_shutdown` / `session_start`.
+- Updated `buildDispatchPayload` `hc send` instructions to encourage concise single-line local wrap-ups after reporting to the parent, and added regression tests in `test/orchestrator.test.ts`.
+
 ## [0.4.0] - 2026-12-25
 
 - Added built-in default roles (`BUILTIN_ROLES`: `implementer`, `scout`, `reviewer`) so `herdr_dispatch` works out of the box without requiring a manual `harness.json`.

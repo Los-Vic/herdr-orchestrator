@@ -311,21 +311,50 @@ export async function adoptTerminalWithLabels(
   return true;
 }
 
+export interface ReapWorkersOptions {
+  excludeAddresses?: ReadonlySet<string>;
+  minTurnByAddress?: ReadonlyMap<string, number>;
+}
+
+export function isChildAutoReapable(
+  detail: TerminalDetail,
+  autoCloseOnDone: boolean,
+  minTurn = 0,
+): boolean {
+  if (detail.state !== "live") return true;
+  if (!autoCloseOnDone) return false;
+  if (minTurn > 0) {
+    return (
+      (detail.agentStatus === "done" || detail.agentStatus === "idle") &&
+      detail.turn > minTurn
+    );
+  }
+  if (detail.agentStatus === "done") return true;
+  if (detail.agentStatus === "idle" && detail.turn > 0) return true;
+  return false;
+}
+
+function isOwnedChildTerminal(detail: TerminalDetail | null, parentAddress: string): detail is TerminalDetail {
+  return (
+    detail !== null &&
+    (detail.parent === parentAddress || detail.labels["orchestrator.parent"] === parentAddress)
+  );
+}
+
 export async function reapFinishedWorkers(
   pi: ExtensionAPI,
   parentAddress: string,
   autoCloseOnDone: boolean,
+  options?: ReapWorkersOptions,
 ): Promise<string[]> {
   return runWithLayoutLock(async () => {
     const children = await listChildTerminals(pi, parentAddress, true);
     if (children.length === 0) return [];
 
     const targets = children.filter((c) => {
-      if (c.state !== "live") return true;
-      if (!autoCloseOnDone) return false;
-      if (c.agentStatus === "done") return true;
-      if (c.agentStatus === "idle" && c.turn > 0) return true;
-      return false;
+      if (options?.excludeAddresses?.has(c.address)) return false;
+      const minTurn = options?.minTurnByAddress?.get(c.address) ?? 0;
+      return isChildAutoReapable(c, autoCloseOnDone, minTurn);
     });
     if (targets.length === 0) return [];
 
@@ -357,6 +386,7 @@ export async function attachSplitLayout(
   childAddress: string,
   placement: PlacementMode,
   focusChild: boolean,
+  options?: ReapWorkersOptions,
 ): Promise<string> {
   if (placement === "bg") return "bg";
 
@@ -377,6 +407,7 @@ export async function attachSplitLayout(
       focusStatus.space === tabCtx.spaceId &&
       focusStatus.tab === tabCtx.tabId;
     let restorePane = focusStatus?.focusedPane ?? tabCtx.parentPane;
+    let reclaimedFocusedPane = false;
 
     if (placement === "tab") {
       const ok = await adoptTerminalWithLabels(pi, parentAddress, childAddress, tabCtx.spaceId);
@@ -386,32 +417,80 @@ export async function attachSplitLayout(
       return ok ? "tab" : "bg(fallback)";
     }
 
+    const detailCache = new Map<string, TerminalDetail | null>();
+    const loadSiblingDetail = async (terminal: string): Promise<TerminalDetail | null> => {
+      if (detailCache.has(terminal)) {
+        return detailCache.get(terminal) ?? null;
+      }
+      const detail = await getTerminal(pi, terminal, 1500);
+      detailCache.set(terminal, detail);
+      return detail;
+    };
+
+    // Proactively reclaim exited zombie panes and (when autoCloseOnDone) already-finished child panes
+    // so new split workers never stack below stale completed panes.
+    if (tabCtx.siblingPanes.length > 0) {
+      let reclaimedFinished = false;
+      for (const sib of tabCtx.siblingPanes) {
+        if (sib.terminal === childAddress || options?.excludeAddresses?.has(sib.terminal)) {
+          continue;
+        }
+        const sibDetail = await loadSiblingDetail(sib.terminal);
+        const minTurn = options?.minTurnByAddress?.get(sib.terminal) ?? 0;
+        if (
+          isOwnedChildTerminal(sibDetail, parentAddress) &&
+          isChildAutoReapable(sibDetail, config.layout.autoCloseOnDone, minTurn)
+        ) {
+          await closeWorkerTerminal(pi, sibDetail, sib.pane);
+          if (restorePane === sib.pane) {
+            restorePane = tabCtx.parentPane;
+            reclaimedFocusedPane = true;
+          }
+          reclaimedFinished = true;
+        }
+      }
+      if (reclaimedFinished) {
+        const refreshed = await getTabPaneContext(pi, parentAddress);
+        if (refreshed) tabCtx = refreshed;
+      }
+    }
+
     // Master-Stack split layout: reclaim an idle/finished pane when right stack hits maxStackPanes
     if (tabCtx.siblingPanes.length >= config.layout.maxStackPanes) {
+      let reclaimedOverflow = false;
       for (const sib of tabCtx.siblingPanes) {
-        const sibDetail = await getTerminal(pi, sib.terminal, 1500);
+        if (sib.terminal === childAddress || options?.excludeAddresses?.has(sib.terminal)) {
+          continue;
+        }
+        const sibDetail = await loadSiblingDetail(sib.terminal);
         if (
-          sibDetail &&
-          (sibDetail.parent === parentAddress ||
-            sibDetail.labels["orchestrator.parent"] === parentAddress) &&
+          isOwnedChildTerminal(sibDetail, parentAddress) &&
           (sibDetail.state !== "live" ||
             (sibDetail.labels.writable !== "true" && sibDetail.agentStatus !== "working"))
         ) {
           await closeWorkerTerminal(pi, sibDetail, sib.pane);
           if (restorePane === sib.pane) {
             restorePane = tabCtx.parentPane;
+            reclaimedFocusedPane = true;
           }
+          reclaimedOverflow = true;
           break;
         }
       }
-      const refreshed = await getTabPaneContext(pi, parentAddress);
-      if (refreshed) tabCtx = refreshed;
+      if (reclaimedOverflow) {
+        const refreshed = await getTabPaneContext(pi, parentAddress);
+        if (refreshed) tabCtx = refreshed;
+      }
     }
 
     if (tabCtx.siblingPanes.length >= config.layout.maxStackPanes) {
       const ok = await adoptTerminalWithLabels(pi, parentAddress, childAddress, tabCtx.spaceId);
       if (ok && focusChild) {
         await focusTerminalPane(pi, childAddress);
+      } else if (reclaimedFocusedPane) {
+        await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
+          timeout: 2000,
+        });
       }
       return ok ? "tab(stack-full)" : "bg(fallback)";
     }
@@ -427,6 +506,10 @@ export async function attachSplitLayout(
       if (!ok) return "bg(fallback)";
       if (focusChild) {
         await focusTerminalPane(pi, childAddress);
+      } else if (reclaimedFocusedPane) {
+        await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
+          timeout: 2000,
+        });
       }
       return "split:right";
     }
