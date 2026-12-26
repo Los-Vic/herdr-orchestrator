@@ -300,6 +300,8 @@ export async function adoptTerminalWithLabels(
   childAddress: string,
   spaceId: string,
   tabId?: string,
+  maxAttempts = 12,
+  delayMs = 100,
 ): Promise<boolean> {
   const spaceLabel = `herdr.space=${stripMachinePrefix(spaceId)}`;
   const tabLabel = tabId ? `herdr.tab=${stripMachinePrefix(tabId)}` : "herdr.tab=";
@@ -307,22 +309,24 @@ export async function adoptTerminalWithLabels(
     timeout: 3000,
   });
   if (res.code !== 0) return false;
-  await waitForTerminalPane(pi, parentAddress, childAddress);
-  return true;
+  return await waitForTerminalPane(pi, parentAddress, childAddress, maxAttempts, delayMs);
 }
 
 export interface ReapWorkersOptions {
   excludeAddresses?: ReadonlySet<string>;
   minTurnByAddress?: ReadonlyMap<string, number>;
+  idleSinceByAddress?: Map<string, number>;
+  nowMs?: number;
 }
 
-export function isChildAutoReapable(
-  detail: TerminalDetail,
-  autoCloseOnDone: boolean,
-  minTurn = 0,
-): boolean {
-  if (detail.state !== "live") return true;
-  if (!autoCloseOnDone) return false;
+export function getKeepIdleMs(detail: TerminalDetail): number {
+  const raw = detail.labels.keep_idle_sec;
+  if (!raw) return 0;
+  const sec = Number(raw);
+  return Number.isFinite(sec) && sec >= 1 ? Math.floor(sec) * 1000 : 0;
+}
+
+export function isChildTurnSettled(detail: TerminalDetail, minTurn = 0): boolean {
   if (minTurn > 0) {
     return (
       (detail.agentStatus === "done" || detail.agentStatus === "idle") &&
@@ -332,6 +336,49 @@ export function isChildAutoReapable(
   if (detail.agentStatus === "done") return true;
   if (detail.agentStatus === "idle" && detail.turn > 0) return true;
   return false;
+}
+
+export function isChildAutoReapable(
+  detail: TerminalDetail,
+  autoCloseOnDone: boolean,
+  minTurn = 0,
+  idleTracking?: { idleSinceByAddress?: Map<string, number>; nowMs?: number },
+): boolean {
+  if (detail.state !== "live") {
+    idleTracking?.idleSinceByAddress?.delete(detail.address);
+    return true;
+  }
+
+  const labelAutoClose = detail.labels.autoclose;
+  const effectiveAutoClose =
+    labelAutoClose === "false"
+      ? false
+      : labelAutoClose === "true"
+        ? true
+        : autoCloseOnDone;
+  const keepIdleMs = getKeepIdleMs(detail);
+
+  if (!effectiveAutoClose && keepIdleMs === 0) {
+    idleTracking?.idleSinceByAddress?.delete(detail.address);
+    return false;
+  }
+
+  if (!isChildTurnSettled(detail, minTurn)) {
+    idleTracking?.idleSinceByAddress?.delete(detail.address);
+    return false;
+  }
+
+  if (keepIdleMs > 0 && idleTracking?.idleSinceByAddress) {
+    const now = idleTracking.nowMs ?? Date.now();
+    let since = idleTracking.idleSinceByAddress.get(detail.address);
+    if (since === undefined) {
+      since = now;
+      idleTracking.idleSinceByAddress.set(detail.address, now);
+    }
+    return now - since >= keepIdleMs;
+  }
+
+  return effectiveAutoClose;
 }
 
 function isOwnedChildTerminal(detail: TerminalDetail | null, parentAddress: string): detail is TerminalDetail {
@@ -354,7 +401,10 @@ export async function reapFinishedWorkers(
     const targets = children.filter((c) => {
       if (options?.excludeAddresses?.has(c.address)) return false;
       const minTurn = options?.minTurnByAddress?.get(c.address) ?? 0;
-      return isChildAutoReapable(c, autoCloseOnDone, minTurn);
+      return isChildAutoReapable(c, autoCloseOnDone, minTurn, {
+        idleSinceByAddress: options?.idleSinceByAddress,
+        nowMs: options?.nowMs,
+      });
     });
     if (targets.length === 0) return [];
 
@@ -367,6 +417,7 @@ export async function reapFinishedWorkers(
       const paneId = tabCtx?.allPaneByTerminal.get(c.address);
       if (paneId) closedPaneIds.add(paneId);
       await closeWorkerTerminal(pi, c, paneId);
+      options?.idleSinceByAddress?.delete(c.address);
       reaped.push(c.name ?? c.address);
     }
 
@@ -439,9 +490,13 @@ export async function attachSplitLayout(
         const minTurn = options?.minTurnByAddress?.get(sib.terminal) ?? 0;
         if (
           isOwnedChildTerminal(sibDetail, parentAddress) &&
-          isChildAutoReapable(sibDetail, config.layout.autoCloseOnDone, minTurn)
+          isChildAutoReapable(sibDetail, config.layout.autoCloseOnDone, minTurn, {
+            idleSinceByAddress: options?.idleSinceByAddress,
+            nowMs: options?.nowMs,
+          })
         ) {
           await closeWorkerTerminal(pi, sibDetail, sib.pane);
+          options?.idleSinceByAddress?.delete(sib.terminal);
           if (restorePane === sib.pane) {
             restorePane = tabCtx.parentPane;
             reclaimedFocusedPane = true;

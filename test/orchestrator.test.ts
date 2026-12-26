@@ -22,6 +22,19 @@ export function isToolCallEventType(name, event) {
   return event?.toolName === name;
 }
 `;
+const PI_TUI_STUB = `
+export class Text {
+  constructor(text = "", paddingX = 0, paddingY = 0) {
+    this.text = text;
+    this.paddingX = paddingX;
+    this.paddingY = paddingY;
+  }
+  render() {
+    return String(this.text).split(/\\r?\\n/);
+  }
+  invalidate() {}
+}
+`;
 
 if (typeof module.registerHooks === "function") {
   module.registerHooks({
@@ -38,6 +51,12 @@ if (typeof module.registerHooks === "function") {
           shortCircuit: true,
         };
       }
+      if (specifier === "@earendil-works/pi-tui") {
+        return {
+          url: `data:text/javascript,${encodeURIComponent(PI_TUI_STUB)}`,
+          shortCircuit: true,
+        };
+      }
       return nextResolve(specifier, context);
     },
   });
@@ -46,17 +65,24 @@ if (typeof module.registerHooks === "function") {
 const {
   BUILTIN_ROLES,
   getConfigFilePath,
+  getReportsStorageDir,
+  getTaskStorageDir,
+  invalidateHarnessConfigCache,
   loadHarnessConfig,
+  loadHarnessConfigCached,
   loadHarnessConfigWithSources,
+  pruneTaskStorageDir,
   readRawHarnessFile,
   removeRoleFromConfig,
   resolveRoleModel,
   restoreRoleInConfig,
   saveRoleToConfig,
   saveTierToConfig,
+  writeRawHarnessFile,
 } = await import("../src/config.ts");
-const { stripShellDataPayloads } = await import("../src/guards.ts");
+const { registerOrchestratorGuards, stripShellDataPayloads } = await import("../src/guards.ts");
 const {
+  adoptTerminalWithLabels,
   attachSplitLayout,
   closeWorkerTerminal,
   isChildAutoReapable,
@@ -65,6 +91,11 @@ const {
   reapFinishedWorkers,
 } = await import("../src/herdr-cli.ts");
 const { default: herdrOrchestrator, buildDispatchPayload } = await import("../src/index.ts");
+const {
+  prepareWorkerReportSlot,
+  resolveCliToolsArg,
+  writeWorkerReport,
+} = await import("../src/report.ts");
 const { getRolesArgumentCompletions } = await import("../src/roles-command.ts");
 
 const tempDirs: string[] = [];
@@ -1033,10 +1064,11 @@ describe("buildDispatchPayload", () => {
     assert.equal(res.taskFile, null);
     assert.match(res.messageToSend, /查找符号定义/);
     assert.match(res.messageToSend, /预算约束：请聚焦核心目标，尽量在 12 轮工具调用内收口并回报，避免无关全量扫描。/);
-    assert.match(res.messageToSend, /hc send t1 -- "<精炼摘要>"/);
+    assert.match(res.messageToSend, /调用 `herdr_report` 工具/);
+    assert.ok(!res.messageToSend.includes('hc send t1 -- "<精炼摘要>"'));
   });
 
-  it("deduplicates budget hint and hc send hint when already present", () => {
+  it("deduplicates budget hint and report/hc send hint when already present", () => {
     const cwd = makeTempDir("herdr-payload-dedup-");
     const cfg = makeConfig(path.join(cwd, "tasks"), 2500, 40);
     const raw = "请分析并在 8 轮工具调用内收口。\n完成后用 hc send t1 汇报。";
@@ -1044,6 +1076,11 @@ describe("buildDispatchPayload", () => {
     const res = buildDispatchPayload(cwd, cfg, "review", "reviewer", "t1", raw, 12);
     assert.equal(res.taskFile, null);
     assert.equal(res.messageToSend, raw);
+
+    const rawReport = "请分析并在 8 轮工具调用内收口。\n完成后调用 herdr_report 汇报。";
+    const resReport = buildDispatchPayload(cwd, cfg, "review", "reviewer", "t1", rawReport, 12);
+    assert.equal(resReport.taskFile, null);
+    assert.equal(resReport.messageToSend, rawReport);
   });
 
   it("stages task to Markdown file when exceeding char threshold or line threshold", () => {
@@ -1054,7 +1091,7 @@ describe("buildDispatchPayload", () => {
     assert.ok(charRes.taskFile !== null);
     assert.ok(fs.existsSync(charRes.taskFile!));
     assert.match(charRes.messageToSend, /请先用 read 工具完整读取任务单/);
-    assert.match(charRes.messageToSend, /hc send t1 -- "<精炼摘要>"/);
+    assert.match(charRes.messageToSend, /调用 `herdr_report` 工具/);
 
     const cfgLine = makeConfig(path.join(cwd, "tasks-line"), 2500, 40);
     const manyLines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n");
@@ -2875,5 +2912,695 @@ describe("reapFinishedWorkers and closeWorkerTerminal", () => {
     });
     assert.deepEqual(r3, ["impl"]);
     assert.equal(c1Killed, true);
+  });
+});
+
+describe("herdr_report and inline batch convergence (v0.5.0)", () => {
+  it("resolves --tools allowlists with herdr_report while preserving modifier-only lists", () => {
+    assert.equal(resolveCliToolsArg(undefined), undefined);
+    assert.equal(resolveCliToolsArg([]), undefined);
+    assert.equal(
+      resolveCliToolsArg(["read", "grep", "find", "ls", "bash"]),
+      "read,grep,find,ls,bash,herdr_report",
+    );
+    assert.equal(
+      resolveCliToolsArg(["read", "herdr_report"]),
+      "read,herdr_report",
+    );
+    assert.equal(resolveCliToolsArg(["-ask_user"]), "-ask_user");
+    assert.equal(resolveCliToolsArg(["read", "-herdr_report"]), "read,-herdr_report");
+  });
+
+  it("registers terminating herdr_report in sub-agent sessions (inline vs async send, preserving raw backticks/$vars)", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const prevArgv = process.argv;
+    const agentDir = makeTempDir("herdr-sub-agent-");
+    const cwd = makeTempDir("herdr-sub-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "t3d";
+    process.argv = [...prevArgv, "--role=scout"];
+    invalidateHarnessConfigCache();
+
+    const execCalls: Array<{ cmd: string; args: string[] }> = [];
+    const registeredTools = new Map<string, { execute: Function }>();
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      on: () => {},
+      registerTool: (tool: { name: string; execute: Function }) => {
+        registeredTools.set(tool.name, tool);
+      },
+      exec: async (cmd: string, args: string[]) => {
+        execCalls.push({ cmd, args });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    try {
+      herdrOrchestrator(mockPi as never);
+      assert.ok(registeredTools.has("herdr_report"));
+      assert.ok(!registeredTools.has("herdr_dispatch"));
+
+      const reportTool = registeredTools.get("herdr_report")!;
+      const cfg = loadHarnessConfig(cwd);
+      const reportsDir = getReportsStorageDir(cwd, cfg);
+
+      // 1. Inline mode (wait: true): writes file, returns terminate: true, ZERO `hc send`
+      prepareWorkerReportSlot(reportsDir, "t3d", {
+        mode: "inline",
+        parentAddress: "t-parent",
+        dispatchedAt: Date.now(),
+      });
+
+      const rawSummary =
+        "Root cause in `LevelInteractablesView.cs`: `PrimitiveSprites.Circle(32)` + `$ARTIFACTS/runs`";
+      const inlineRes = await reportTool.execute(
+        "rc-1",
+        { summary: rawSummary, status: "done" },
+        undefined,
+        undefined,
+        { cwd },
+      );
+      assert.equal(inlineRes.terminate, true);
+      assert.equal(inlineRes.details.deliveredVia, "inline");
+      assert.equal(inlineRes.details.summary, rawSummary);
+      assert.equal(execCalls.length, 0);
+
+      // 2. Async send mode (wait: false): sends verbatim via argv (no shell escaping loss) + terminate: true
+      prepareWorkerReportSlot(reportsDir, "t3d", {
+        mode: "send",
+        parentAddress: "t-parent",
+        dispatchedAt: Date.now(),
+      });
+      const asyncRes = await reportTool.execute(
+        "rc-2",
+        { summary: rawSummary, status: "blocked" },
+        undefined,
+        undefined,
+        { cwd },
+      );
+      assert.equal(asyncRes.terminate, true);
+      assert.equal(asyncRes.details.status, "blocked");
+      assert.equal(asyncRes.details.deliveredVia, "hc-send");
+      assert.equal(execCalls.length, 1);
+      assert.deepEqual(execCalls[0], {
+        cmd: "hc",
+        args: ["send", "t-parent", "--", rawSummary],
+      });
+    } finally {
+      process.argv = prevArgv;
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("converges parallel batch workers with inline herdr_report files, progress updates, and custom renderers", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-inline-batch-agent-");
+    const cwd = makeTempDir("herdr-inline-batch-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-b";
+    invalidateHarnessConfigCache();
+
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        tiers: {
+          lite: { provider: "mock", model: "mock-lite", thinking: "low" },
+        },
+      }),
+      "utf8",
+    );
+
+    const runCommands: string[][] = [];
+    const readCalls: string[] = [];
+    const updates: string[] = [];
+    let dispatchTool: {
+      execute: Function;
+      renderCall: Function;
+      renderResult: Function;
+    } | undefined;
+
+    const workerStates = new Map<string, { name: string; status: string; turn: number }>();
+    let seq = 0;
+
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      on: () => {},
+      registerTool: (t: typeof dispatchTool & { name: string }) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          for (const [addr, st] of workerStates.entries()) {
+            if (addr === target || st.name === target) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  address: addr,
+                  name: st.name,
+                  state: "live",
+                  status: st.status,
+                  turn: st.turn,
+                  labels: { "orchestrator.parent": "parent-b", role: "scout" },
+                }),
+                stderr: "",
+              };
+            }
+          }
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          runCommands.push(args);
+          seq += 1;
+          const addr = `w-${seq}`;
+          const nameIdx = args.indexOf("--name");
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : addr;
+          workerStates.set(addr, { name, status: "working", turn: 0 });
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args[2] === "--timeout" && args[3] === "30") {
+          return { code: 0, stdout: "ready", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return { code: 0, stdout: "sent", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+          const target = args[1];
+          const cfg = loadHarnessConfig(cwd);
+          const reportsDir = getReportsStorageDir(cwd, cfg);
+          if (target === "w-1") {
+            // w-1 and w-2 finish via herdr_report (`terminate: true` -> idle, turn: 1), w-3 still working
+            writeWorkerReport(reportsDir, {
+              address: "w-1",
+              role: "scout",
+              status: "done",
+              summary: "Report 1 with `SdfSprites.cs` and $ARTIFACTS",
+              createdAt: Date.now(),
+            });
+            writeWorkerReport(reportsDir, {
+              address: "w-2",
+              role: "scout",
+              status: "done",
+              summary: "Report 2 with `EnemyAvatar.cs`",
+              createdAt: Date.now(),
+            });
+            workerStates.get("w-1")!.status = "idle";
+            workerStates.get("w-1")!.turn = 1;
+            workerStates.get("w-2")!.status = "idle";
+            workerStates.get("w-2")!.turn = 1;
+            return { code: 0, stdout: JSON.stringify({ reason: "idle", turn: 1 }), stderr: "" };
+          }
+          writeWorkerReport(reportsDir, {
+            address: "w-3",
+            role: "scout",
+            status: "blocked",
+            summary: "Report 3 blocked on `MissingConfig.json`",
+            createdAt: Date.now(),
+          });
+          workerStates.get("w-3")!.status = "idle";
+          workerStates.get("w-3")!.turn = 1;
+          return { code: 0, stdout: JSON.stringify({ reason: "idle", turn: 1 }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "read") {
+          readCalls.push(args[1]);
+          return { code: 0, stdout: "screen fallback", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              terminals: Array.from(workerStates.keys()).map((address) => ({ address })),
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "rm") {
+          workerStates.delete(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app") return { code: 1, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    herdrOrchestrator(mockPi as never, { deferredReapDelaysMs: [] });
+
+    try {
+      const batchInput = {
+        workers: [
+          { role: "scout", task: "Inspect rendering" },
+          { role: "scout", task: "Inspect enemies" },
+          { role: "scout", task: "Inspect config" },
+        ],
+        wait: true,
+      };
+
+      const dummyTheme = {
+        fg: (_c: string, s: string) => s,
+        bold: (s: string) => s,
+      };
+      const callRendered = dispatchTool!.renderCall(batchInput, dummyTheme).render(100).join("\n");
+      assert.match(callRendered, /batch\(3\)/);
+
+      const res = await dispatchTool!.execute(
+        "call-batch-inline",
+        batchInput,
+        undefined,
+        (u: { content?: Array<{ text?: string }> }) => {
+          const txt = u.content?.[0]?.text;
+          if (txt) updates.push(txt);
+        },
+        { cwd, hasUI: false, ui: { setStatus: () => {}, notify: () => {} } },
+      );
+
+      // Verify --tools automatically included herdr_report for built-in scout allowlist
+      for (const args of runCommands) {
+        const toolsIdx = args.indexOf("--tools");
+        assert.ok(toolsIdx >= 0);
+        assert.match(args[toolsIdx + 1], /\bherdr_report\b/);
+      }
+
+      // Zero `hc read` needed since all 3 reports were collected via inline report files
+      assert.equal(readCalls.length, 0);
+      assert.ok(updates.some((u) => u.includes("2/3 completed")));
+
+      assert.equal(res.details.status, "completed");
+      const workers = res.details.workers as Array<Record<string, unknown>>;
+      assert.equal(workers.length, 3);
+      assert.equal(workers[0].report, "Report 1 with `SdfSprites.cs` and $ARTIFACTS");
+      assert.equal(workers[0].reportDeliveredVia, "herdr_report");
+      assert.equal(workers[0].reportDeliveredViaHcSend, false);
+      assert.equal((workers[0].waitResult as Record<string, unknown>).message, workers[0].report);
+      assert.equal(workers[1].report, "Report 2 with `EnemyAvatar.cs`");
+      assert.equal(workers[2].report, "Report 3 blocked on `MissingConfig.json`");
+      assert.equal(workers[2].reportStatus, "blocked");
+
+      const collapsed = dispatchTool!
+        .renderResult(res, { expanded: false, isPartial: false }, dummyTheme)
+        .render(100)
+        .join("\n");
+      assert.match(collapsed, /Report 1 with `SdfSprites\.cs`/);
+      assert.match(collapsed, /! blocked/);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+});
+
+describe("registerOrchestratorGuards and config caching (v0.5.0)", () => {
+  it("caches loadHarnessConfigCached until file changes or writeRawHarnessFile invalidates", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-cache-agent-");
+    const cwd = makeTempDir("herdr-cache-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    invalidateHarnessConfigCache();
+
+    try {
+      const c1 = loadHarnessConfigCached(cwd);
+      const c2 = loadHarnessConfigCached(cwd);
+      assert.equal(c1, c2);
+
+      writeRawHarnessFile(getConfigFilePath(cwd, "global"), {
+        layout: { maxStackPanes: 5 },
+      });
+      const c3 = loadHarnessConfigCached(cwd);
+      assert.notEqual(c1, c3);
+      assert.equal(c3.layout.maxStackPanes, 5);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("enforces sub-agent guards (hc file write, git checkout/stash/clean, hc kill) and parent zero-child short-circuit + git collision lock", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-guard-agent-");
+    const cwd = makeTempDir("herdr-guard-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-g";
+    invalidateHarnessConfigCache();
+
+    try {
+      // 1. Sub-agent read-only & command guards
+      let subHandler: ((event: unknown, ctx: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>) | undefined;
+      const subPi = {
+        on: (ev: string, fn: NonNullable<typeof subHandler>) => {
+          if (ev === "tool_call") subHandler = fn;
+        },
+        exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+      };
+      registerOrchestratorGuards(subPi as never, "scout");
+
+      assert.equal((await subHandler!({ toolName: "edit", input: { path: "a.ts" } }, { cwd }))?.block, true);
+      assert.equal((await subHandler!({ toolName: "bash", input: { command: "hc file write a.ts" } }, { cwd }))?.block, true);
+      assert.equal((await subHandler!({ toolName: "bash", input: { command: "git checkout -- a.ts" } }, { cwd }))?.block, true);
+      assert.equal((await subHandler!({ toolName: "bash", input: { command: "git stash push" } }, { cwd }))?.block, true);
+      assert.equal((await subHandler!({ toolName: "bash", input: { command: "hc kill t1" } }, { cwd }))?.block, true);
+      // Read-only git and quoted literals must pass
+      assert.equal(await subHandler!({ toolName: "bash", input: { command: "git status --short && git diff" } }, { cwd }), undefined);
+      assert.equal(await subHandler!({ toolName: "bash", input: { command: 'rg "git checkout" src/' } }, { cwd }), undefined);
+
+      // 2. Parent zero-child short-circuit (0 `hc` spawns!) + active writer collision lock
+      let hasActive = false;
+      let hcExecCount = 0;
+      let writerStatus = "working";
+      let parentHandler: typeof subHandler;
+
+      const parentPi = {
+        on: (ev: string, fn: NonNullable<typeof subHandler>) => {
+          if (ev === "tool_call") parentHandler = fn;
+        },
+        exec: async (cmd: string, args: string[]) => {
+          hcExecCount += 1;
+          if (cmd === "hc" && args[0] === "get" && args[1] === "impl") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "t-impl",
+                name: "impl",
+                state: "live",
+                status: writerStatus,
+                labels: { "orchestrator.parent": "parent-g", writable: "true" },
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 1, stdout: "", stderr: "" };
+        },
+      };
+
+      registerOrchestratorGuards(parentPi as never, null, {
+        hasMaybeActiveChildren: () => hasActive,
+      });
+
+      // When no children are known/in-flight, parent edits spawn ZERO `hc` processes
+      const allowNoChild = await parentHandler!(
+        { toolName: "edit", input: { path: "src/app.ts" } },
+        { cwd },
+      );
+      assert.equal(allowNoChild, undefined);
+      assert.equal(hcExecCount, 0);
+
+      // When active writer is working, both file edit and git mutation in bash are blocked
+      hasActive = true;
+      const blockEdit = await parentHandler!(
+        { toolName: "edit", input: { path: "src/app.ts" } },
+        { cwd },
+      );
+      assert.equal(blockEdit?.block, true);
+      assert.equal(hcExecCount, 1);
+
+      const blockGit = await parentHandler!(
+        { toolName: "bash", input: { command: "git checkout -- src/app.ts" } },
+        { cwd },
+      );
+      assert.equal(blockGit?.block, true);
+
+      // Read-only git diff in parent bash is allowed even while writer works
+      const allowDiff = await parentHandler!(
+        { toolName: "bash", input: { command: "git diff --stat" } },
+        { cwd },
+      );
+      assert.equal(allowDiff, undefined);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+});
+
+describe("wait diagnostics, model drift recreation, keepIdleSeconds, and task GC (v0.5.0)", () => {
+  it("captures tailOutput on timeout, supports killOnTimeout, and ignores unattributed parent messages", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-timeout-agent-");
+    const cwd = makeTempDir("herdr-timeout-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-t";
+    invalidateHarnessConfigCache();
+
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        tiers: { fast: { provider: "mock", model: "m-fast", thinking: "medium" } },
+        roles: {
+          implementer: {
+            tier: "fast",
+            terminal: "impl",
+            placement: "bg",
+            writable: true,
+            singleton: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const calls: string[] = [];
+    let waitAttempt = 0;
+    let dispatchTool: { execute: Function } | undefined;
+
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      on: () => {},
+      registerTool: (t: { name: string; execute: Function }) => {
+        if (t.name === "herdr_dispatch") dispatchTool = t;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "get" && args[1] === "impl") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "t-hang") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "t-hang",
+              name: "impl",
+              state: "live",
+              status: "working",
+              turn: 0,
+              labels: { "orchestrator.parent": "parent-t" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          return { code: 0, stdout: JSON.stringify({ address: "t-hang" }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait" && args.includes("--json")) {
+          waitAttempt += 1;
+          if (waitAttempt === 1) {
+            // Simulate user typing into parent terminal (reason: "message" without matching child `from`)
+            return { code: 0, stdout: JSON.stringify({ reason: "message" }), stderr: "" };
+          }
+          return { code: 1, stdout: JSON.stringify({ reason: "timeout" }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "read") {
+          return { code: 0, stdout: "Stuck waiting for lock at step 3...", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "herdr-app") return { code: 1, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    herdrOrchestrator(mockPi as never, { deferredReapDelaysMs: [] });
+
+    try {
+      const res = await dispatchTool!.execute(
+        "call-to",
+        {
+          role: "implementer",
+          task: "run step",
+          wait: true,
+          waitTimeout: 15,
+          killOnTimeout: true,
+        },
+        undefined,
+        undefined,
+        { cwd, hasUI: false, ui: { setStatus: () => {}, notify: () => {} } },
+      );
+
+      // Must NOT have settled prematurely on waitAttempt=1 (unattributed message)
+      assert.equal(waitAttempt, 2);
+      assert.equal(res.details.status, "timeout");
+      assert.equal(res.details.tailOutput, "Stuck waiting for lock at step 3...");
+      assert.equal(res.details.waitResult.killedOnTimeout, true);
+      assert.ok(calls.includes("hc kill t-hang"));
+      assert.ok(calls.includes("hc rm t-hang"));
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("recreates existing terminal on model drift, honors keepIdleSeconds + adoptTerminalWithLabels failure, and prunes old task files", async () => {
+    // 1. keepIdleSeconds & role autoclose=false in isChildAutoReapable
+    const idleMap = new Map<string, number>();
+    const keepWorker = {
+      address: "c-keep",
+      name: "impl",
+      parent: "parent-1",
+      state: "live",
+      agentStatus: "idle",
+      turn: 1,
+      labels: { keep_idle_sec: "60" },
+    };
+    assert.equal(
+      isChildAutoReapable(keepWorker, true, 0, { idleSinceByAddress: idleMap, nowMs: 1000 }),
+      false,
+    );
+    assert.equal(
+      isChildAutoReapable(keepWorker, true, 0, { idleSinceByAddress: idleMap, nowMs: 30_000 }),
+      false,
+    );
+    assert.equal(
+      isChildAutoReapable(keepWorker, true, 0, { idleSinceByAddress: idleMap, nowMs: 61_000 }),
+      true,
+    );
+
+    const pinnedWorker = {
+      ...keepWorker,
+      address: "c-pinned",
+      labels: { autoclose: "false" },
+    };
+    assert.equal(isChildAutoReapable(pinnedWorker, true, 0), false);
+
+    // 2. adoptTerminalWithLabels returns false when pane never materializes
+    const neverPanePi = {
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "label") return { code: 0, stdout: "", stderr: "" };
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [{ id: "sp1", tabs: [{ id: "tb1", terminals: [{ terminal: "p1", pane: "pane-p1" }] }] }],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const adoptedOk = await adoptTerminalWithLabels(neverPanePi as never, "p1", "c-missing", "sp1", "tb1", 2, 5);
+    assert.equal(adoptedOk, false);
+
+    // 3. Model drift auto-recreation during reuse: true
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-drift-agent-");
+    const cwd = makeTempDir("herdr-drift-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "parent-d";
+    invalidateHarnessConfigCache();
+
+    let dispatchTool: { execute: Function } | undefined;
+    const calls: string[] = [];
+
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      on: () => {},
+      registerTool: (t: { name: string; execute: Function }) => {
+        if (t.name === "herdr_dispatch") dispatchTool = t;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "get" && args[1] === "review") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "old-review",
+              name: "review",
+              state: "live",
+              status: "idle",
+              turn: 2,
+              labels: {
+                "orchestrator.parent": "parent-d",
+                role: "reviewer",
+                model: "mock/old-model:low",
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          return { code: 0, stdout: JSON.stringify({ address: "new-review" }), stderr: "" };
+        }
+        if (cmd === "herdr-app") return { code: 1, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    herdrOrchestrator(mockPi as never, { deferredReapDelaysMs: [] });
+
+    try {
+      const res = await dispatchTool!.execute(
+        "call-drift",
+        { role: "reviewer", task: "audit changes", reuse: true, wait: false },
+        undefined,
+        undefined,
+        {
+          cwd,
+          model: { provider: "mock", id: "new-model" },
+          thinkingLevel: "high",
+          hasUI: false,
+          ui: { setStatus: () => {}, notify: () => {} },
+        },
+      );
+
+      assert.equal(res.details.reused, false);
+      assert.equal(res.details.address, "new-review");
+      assert.match(String(res.details.recreatedReason), /model-changed/);
+      assert.ok(calls.includes("hc kill old-review"));
+      assert.ok(calls.includes("hc rm old-review"));
+
+      // 4. pruneTaskStorageDir cleans old .md and reports/*.json while preserving fresh files
+      const taskDir = getTaskStorageDir(cwd, loadHarnessConfig(cwd));
+      fs.mkdirSync(path.join(taskDir, "reports"), { recursive: true });
+      const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+      for (let i = 0; i < 8; i++) {
+        const f = path.join(taskDir, `impl-old-${i}.md`);
+        fs.writeFileSync(f, "old", "utf8");
+        fs.utimesSync(f, oldTime, oldTime);
+      }
+      const freshFile = path.join(taskDir, "impl-fresh.md");
+      fs.writeFileSync(freshFile, "fresh", "utf8");
+
+      const removed = pruneTaskStorageDir(taskDir, 5, 10 * 60 * 1000);
+      assert.equal(removed, 4);
+      assert.ok(fs.existsSync(freshFile));
+      assert.equal(fs.readdirSync(taskDir).filter((n) => n.endsWith(".md")).length, 5);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
   });
 });

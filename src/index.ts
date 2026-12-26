@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   type HarnessConfig,
@@ -9,24 +10,35 @@ import {
   VALID_THINKING,
   cloneBuiltinRoles,
   detectCurrentRole,
+  getReportsStorageDir,
   getTaskStorageDir,
   loadHarnessConfig,
+  pruneTaskStorageDir,
   resolveRoleModel,
 } from "./config.ts";
 import { registerOrchestratorGuards } from "./guards.ts";
-import { registerRolesCommand } from "./roles-command.ts";
 import {
+  type TerminalDetail,
   attachSplitLayout,
   closeWorkerTerminal,
   focusTerminalPane,
+  getKeepIdleMs,
   getTabPaneContext,
   getTerminal,
   getWindowFocusStatus,
+  isChildTurnSettled,
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
-  type TerminalDetail,
 } from "./herdr-cli.ts";
+import {
+  type WorkerReportStatus,
+  prepareWorkerReportSlot,
+  readWorkerReport,
+  registerSubagentReportTool,
+  resolveCliToolsArg,
+} from "./report.ts";
+import { registerRolesCommand } from "./roles-command.ts";
 
 const TERMINAL_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 
@@ -116,10 +128,10 @@ export function buildDispatchPayload(
     const hint = Math.floor(maxTurnsHint);
     parts.push(`预算约束：请聚焦核心目标，尽量在 ${hint} 轮工具调用内收口并回报，避免无关全量扫描。`);
   }
-  const hasSendHint = /\bhc\s+send\b/.test(rawTask);
-  if (!hasSendHint) {
+  const hasReportHint = /\bherdr_report\b|\bhc\s+send\b/.test(rawTask);
+  if (!hasReportHint) {
     parts.push(
-      `完成或受阻时请使用 \`hc send ${parentAddress} -- "<精炼摘要>"\` 向父终端回报，回报后直接用一句话简短结束当前回合，无需在本地终端重复长篇输出。`,
+      `完成或受阻时请调用 \`herdr_report\` 工具（传入精炼完整的 \`summary\` 与 \`status\`）向父终端 ${parentAddress} 回报并自动结束当前回合；请勿在 bash 中手写双引号 \`hc send\`（以免反引号或 \`$\` 被 Shell 展开吞字）。`,
     );
   }
   const fullTask = parts.join("\n\n");
@@ -143,7 +155,7 @@ export function buildDispatchPayload(
 
   const compactMessage =
     `请先用 read 工具完整读取任务单 "${normalizedPath}" 并严格按要求执行。` +
-    `完成或受阻时必须用 hc send ${parentAddress} -- "<精炼摘要>" 向父终端回报，回报后直接用一句话简短结束当前回合，无需在本地终端重复长篇输出。`;
+    `完成或受阻时请直接调用 \`herdr_report\` 工具（传入 \`summary\` 与 \`status\`）向父终端 ${parentAddress} 回报并自动结束当前回合，无需在本地终端重复长篇输出。`;
   return { messageToSend: compactMessage, taskFile: normalizedPath };
 }
 
@@ -281,6 +293,41 @@ function parseWaitResult(
   return { waitResult, reason };
 }
 
+function evaluateReuseCompatibility(
+  reuseRequested: boolean,
+  roleId: string,
+  expectedModel: string,
+  existing: TerminalDetail | null,
+): { canReuse: boolean; recreatedReason?: string } {
+  if (!reuseRequested || !existing || existing.state !== "live") {
+    return { canReuse: false };
+  }
+  if (existing.labels.role && existing.labels.role !== roleId) {
+    return {
+      canReuse: false,
+      recreatedReason: `role-changed(${existing.labels.role}->${roleId})`,
+    };
+  }
+  if (existing.labels.model && existing.labels.model !== expectedModel) {
+    return {
+      canReuse: false,
+      recreatedReason: `model-changed(${existing.labels.model}->${expectedModel})`,
+    };
+  }
+  return { canReuse: true };
+}
+
+function previewTaskFirstLine(task: string | undefined, maxLen = 72): string {
+  if (!task) return "";
+  const first =
+    task
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  if (first.length <= maxLen) return first;
+  return `${first.slice(0, maxLen - 1)}…`;
+}
+
 export default function herdrOrchestrator(
   pi: ExtensionAPI,
   options?: HerdrOrchestratorOptions,
@@ -297,16 +344,21 @@ export default function herdrOrchestrator(
   });
 
   const currentRole = detectCurrentRole();
-  registerOrchestratorGuards(pi, currentRole);
 
   let hasKnownChildren = false;
   let reapedInCurrentTurn = false;
   let sessionGeneration = 0;
   let deferredReapTimer: ReturnType<typeof setTimeout> | null = null;
   let deferredReapAttempt = 0;
+  let keepIdleTimer: ReturnType<typeof setTimeout> | null = null;
   const inFlightAddresses = new Set<string>();
   const minTurnByAddress = new Map<string, number>();
+  const idleSinceByAddress = new Map<string, number>();
   let reapQueue: Promise<void> = Promise.resolve();
+
+  registerOrchestratorGuards(pi, currentRole, {
+    hasMaybeActiveChildren: () => hasKnownChildren || inFlightAddresses.size > 0,
+  });
 
   const clearDeferredReap = (): void => {
     if (deferredReapTimer !== null) {
@@ -316,23 +368,42 @@ export default function herdrOrchestrator(
     deferredReapAttempt = 0;
   };
 
+  const clearKeepIdleTimer = (): void => {
+    if (keepIdleTimer !== null) {
+      clearTimeout(keepIdleTimer);
+      keepIdleTimer = null;
+    }
+  };
+
   pi.on("session_shutdown", () => {
     sessionGeneration += 1;
     clearDeferredReap();
+    clearKeepIdleTimer();
     inFlightAddresses.clear();
     minTurnByAddress.clear();
+    idleSinceByAddress.clear();
   });
 
   pi.on("session_start", async (_event, ctx) => {
     sessionGeneration += 1;
     clearDeferredReap();
+    clearKeepIdleTimer();
     inFlightAddresses.clear();
     minTurnByAddress.clear();
+    idleSinceByAddress.clear();
 
     if (currentRole) {
       await refreshFooterStatus(pi, ctx, currentRole, undefined, footerTracker);
       return;
     }
+
+    try {
+      const cfg = loadHarnessConfig(ctx.cwd);
+      pruneTaskStorageDir(getTaskStorageDir(ctx.cwd, cfg), cfg.layout.maxTaskFiles ?? 60);
+    } catch {
+      // Ignore non-fatal storage GC errors
+    }
+
     const parentAddress = process.env.HC_TERMINAL_ID;
     if (!parentAddress) {
       hasKnownChildren = false;
@@ -361,6 +432,7 @@ export default function herdrOrchestrator(
         taskFileLineThreshold: 40,
         defaultWaitTimeout: 600,
         autoCloseOnDone: true,
+        maxTaskFiles: 60,
         notifyParent: false,
       },
       tiers: {},
@@ -380,8 +452,9 @@ export default function herdrOrchestrator(
     });
   }
 
-  // Sub-agent sessions do not expose orchestration tools or worker management commands
+  // Sub-agent sessions expose `herdr_report` (`terminate: true`) and hide parent orchestration tools
   if (currentRole) {
+    registerSubagentReportTool(pi, currentRole);
     return;
   }
 
@@ -434,6 +507,27 @@ export default function herdrOrchestrator(
     deferredReapTimer = timer;
   }
 
+  function scheduleKeepIdleReap(ctx: ExtensionContext, delayMs: number): void {
+    clearKeepIdleTimer();
+    const gen = sessionGeneration;
+    const waitMs = Math.max(25, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      keepIdleTimer = null;
+      if (gen !== sessionGeneration) return;
+      void (async () => {
+        try {
+          const remaining = await autoReapIfNeeded(ctx, undefined, true);
+          if (gen !== sessionGeneration) return;
+          await refreshFooterStatus(pi, ctx, null, remaining ?? undefined, footerTracker);
+        } catch {
+          // Ignore transient CLI errors during idle TTL reap
+        }
+      })();
+    }, waitMs);
+    timer.unref?.();
+    keepIdleTimer = timer;
+  }
+
   const autoReapIfNeeded = (
     ctx: ExtensionContext,
     extraExclude?: ReadonlySet<string>,
@@ -444,7 +538,9 @@ export default function herdrOrchestrator(
       if (!parentAddress) {
         hasKnownChildren = false;
         minTurnByAddress.clear();
+        idleSinceByAddress.clear();
         clearDeferredReap();
+        clearKeepIdleTimer();
         return null;
       }
       let autoCloseOnDone = true;
@@ -459,9 +555,12 @@ export default function herdrOrchestrator(
         for (const addr of extraExclude) excludeAddresses.add(addr);
       }
 
+      const nowMs = Date.now();
       await reapFinishedWorkers(pi, parentAddress, autoCloseOnDone, {
         excludeAddresses,
         minTurnByAddress,
+        idleSinceByAddress,
+        nowMs,
       });
       const remaining = await listChildTerminals(pi, parentAddress, true);
       const liveAddresses = new Set(
@@ -472,20 +571,55 @@ export default function herdrOrchestrator(
           minTurnByAddress.delete(addr);
         }
       }
+      for (const addr of idleSinceByAddress.keys()) {
+        if (!liveAddresses.has(addr)) {
+          idleSinceByAddress.delete(addr);
+        }
+      }
       hasKnownChildren = remaining.length > 0;
 
-      const shouldScheduleDeferred =
-        autoCloseOnDone &&
-        remaining.some(
-          (c) =>
-            !excludeAddresses.has(c.address) &&
+      let shouldScheduleDeferred = false;
+      let nearestKeepExpiryMs: number | null = null;
+
+      for (const c of remaining) {
+        if (c.state !== "live" || excludeAddresses.has(c.address)) continue;
+        const labelAuto = c.labels.autoclose;
+        const effectiveAuto =
+          labelAuto === "false" ? false : labelAuto === "true" ? true : autoCloseOnDone;
+        const keepIdleMs = getKeepIdleMs(c);
+        const minTurn = minTurnByAddress.get(c.address) ?? 0;
+
+        if (!isChildTurnSettled(c, minTurn)) {
+          if (
             c.agentStatus !== "blocked" &&
-            c.agentStatus !== "error",
-        );
+            c.agentStatus !== "error" &&
+            (effectiveAuto || keepIdleMs > 0)
+          ) {
+            shouldScheduleDeferred = true;
+          }
+          continue;
+        }
+
+        if (keepIdleMs > 0) {
+          const since = idleSinceByAddress.get(c.address) ?? nowMs;
+          idleSinceByAddress.set(c.address, since);
+          const remMs = Math.max(25, since + keepIdleMs - nowMs + 50);
+          if (nearestKeepExpiryMs === null || remMs < nearestKeepExpiryMs) {
+            nearestKeepExpiryMs = remMs;
+          }
+        }
+      }
+
       if (shouldScheduleDeferred) {
         scheduleDeferredReap(ctx, !fromTimer);
       } else {
         clearDeferredReap();
+      }
+
+      if (nearestKeepExpiryMs !== null) {
+        scheduleKeepIdleReap(ctx, nearestKeepExpiryMs);
+      } else {
+        clearKeepIdleTimer();
       }
 
       return remaining;
@@ -519,13 +653,13 @@ export default function herdrOrchestrator(
     name: "herdr_dispatch",
     label: "Herdr Dispatch",
     description:
-      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) in a Herdr split pane, handling layout placement, model tier/inheritance resolution, and long-task file staging automatically.",
+      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) in a Herdr split pane, handling layout placement, model tier/inheritance resolution, long-task file staging, and inline report collection automatically.",
     promptSnippet:
       "Dispatch or reuse a sub-agent role (built-in: scout, implementer, reviewer) in a Herdr split pane",
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to sub-agent roles (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) instead of manually constructing hc run or herdr-app split commands.",
-      "For single-worker dispatch, prefer wait: true to wait synchronously and eliminate extra parent glue turns.",
-      "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and wait until all finish; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
+      "For single-worker dispatch, prefer wait: true to wait synchronously and receive the worker's report inline in the tool result without extra glue turns.",
+      "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and receive all reports inline in one result; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
       "Never mix `hc wait` with other tool calls in the same batch.",
       "After dispatching, do not duplicate the investigation or review the sub-agent is performing, and do not poll with `hc read` mid-flight.",
     ],
@@ -538,7 +672,7 @@ export default function herdrOrchestrator(
       ),
       task: Type.Optional(
         Type.String({
-          description: "Task specification for the sub-agent (single-worker mode; omit when using `workers`)",
+          description: "Task specification for the sub-agent (single-worker mode, omit when using `workers`)",
         }),
       ),
       name: Type.Optional(
@@ -548,7 +682,7 @@ export default function herdrOrchestrator(
       ),
       reuse: Type.Optional(
         Type.Boolean({
-          description: "Reuse an existing idle terminal of the same name if available (default: true)",
+          description: "Reuse an existing idle terminal of the same name and matching model if available (default: true)",
         }),
       ),
       focus: Type.Optional(
@@ -568,6 +702,12 @@ export default function herdrOrchestrator(
             "Wait timeout in seconds when waiting (defaults to role.waitTimeout or layout.defaultWaitTimeout)",
         }),
       ),
+      killOnTimeout: Type.Optional(
+        Type.Boolean({
+          description:
+            "Terminate timed-out worker terminal(s) and close their panes when waitTimeout expires (default: false)",
+        }),
+      ),
       workers: Type.Optional(
         Type.Array(
           Type.Object({
@@ -585,7 +725,7 @@ export default function herdrOrchestrator(
             ),
             reuse: Type.Optional(
               Type.Boolean({
-                description: "Reuse an existing idle terminal of the same name if available (default: true)",
+                description: "Reuse an existing idle terminal of the same name and matching model if available (default: true)",
               }),
             ),
           }),
@@ -596,6 +736,106 @@ export default function herdrOrchestrator(
         ),
       ),
     }),
+
+    renderCall(args, theme) {
+      const raw = (args ?? {}) as {
+        role?: string;
+        task?: string;
+        name?: string;
+        wait?: boolean;
+        workers?: Array<{ role?: string; task?: string; name?: string }>;
+      };
+      if (Array.isArray(raw.workers) && raw.workers.length > 0) {
+        const rolesSummary = raw.workers.map((w) => w.name || w.role || "worker").join(", ");
+        const header = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", `batch(${raw.workers.length})`)} ${theme.fg("muted", `[${rolesSummary}]`)}`;
+        const items = raw.workers
+          .slice(0, 4)
+          .map(
+            (w, idx) =>
+              `  ${theme.fg("dim", `${idx + 1}.`)} ${theme.fg("text", w.name || w.role || "worker")}: ${theme.fg("muted", previewTaskFirstLine(w.task, 64))}`,
+          );
+        if (raw.workers.length > 4) {
+          items.push(theme.fg("dim", `  … +${raw.workers.length - 4} more`));
+        }
+        return new Text([header, ...items].join("\n"), 0, 0);
+      }
+
+      const roleLabel = raw.name ? `${raw.role ?? "worker"}(${raw.name})` : (raw.role ?? "worker");
+      const modeTag = raw.wait ? "sync" : "async";
+      const preview = previewTaskFirstLine(raw.task, 72);
+      const line = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", roleLabel)} ${theme.fg("dim", `[${modeTag}]`)}${preview ? ` ${theme.fg("muted", preview)}` : ""}`;
+      return new Text(line, 0, 0);
+    },
+
+    renderResult(result, { expanded, isPartial }, theme) {
+      if (isPartial) {
+        const first = result.content?.[0];
+        const partialText = first && first.type === "text" ? first.text : "Dispatching...";
+        return new Text(theme.fg("muted", partialText), 0, 0);
+      }
+
+      const details = result.details as Record<string, unknown> | undefined;
+      if (!details || typeof details !== "object") {
+        const first = result.content?.[0];
+        return new Text(first && first.type === "text" ? first.text : "", 0, 0);
+      }
+
+      const rawWorkers = Array.isArray(details.workers)
+        ? (details.workers as Array<Record<string, unknown>>)
+        : [details];
+
+      const lines: string[] = [];
+      for (const w of rawWorkers) {
+        const st = typeof w.status === "string" ? w.status : "completed";
+        const repSt = typeof w.reportStatus === "string" ? w.reportStatus : undefined;
+        const badge =
+          st === "timeout"
+            ? theme.fg("warning", "⏱ timeout")
+            : st === "aborted"
+              ? theme.fg("warning", "⊘ aborted")
+              : st === "dispatched"
+                ? theme.fg("accent", "→ dispatched")
+                : repSt === "blocked"
+                  ? theme.fg("warning", "! blocked")
+                  : theme.fg("success", "✓ done");
+
+        const term = typeof w.terminal === "string" ? w.terminal : "worker";
+        const addr = typeof w.address === "string" ? w.address : "";
+        const role = typeof w.role === "string" ? w.role : "";
+        const model = typeof w.model === "string" ? w.model : "";
+        const layout = typeof w.layout === "string" ? w.layout : "";
+        const reusedTag = w.reused ? " · reused" : "";
+        const meta = [role, model, layout].filter(Boolean).join(" · ") + reusedTag;
+
+        lines.push(
+          `${badge} ${theme.bold(term)}${addr ? theme.fg("dim", ` (${addr})`) : ""} ${theme.fg("muted", `[${meta}]`)}`,
+        );
+
+        const bodyText =
+          typeof w.report === "string" && w.report.trim()
+            ? w.report.trim()
+            : typeof w.tailOutput === "string" && w.tailOutput.trim()
+              ? w.tailOutput.trim()
+              : "";
+
+        if (bodyText) {
+          const bodyLines = bodyText.split(/\r?\n/);
+          const maxPreviewLines = expanded ? bodyLines.length : 6;
+          for (const bl of bodyLines.slice(0, maxPreviewLines)) {
+            lines.push(`  ${theme.fg("text", bl)}`);
+          }
+          if (!expanded && bodyLines.length > maxPreviewLines) {
+            lines.push(
+              `  ${theme.fg("dim", `… (+${bodyLines.length - maxPreviewLines} lines, expand tool output to view full report)`)}`,
+            );
+          }
+        } else if (w.reportDeliveredViaHcSend) {
+          lines.push(`  ${theme.fg("dim", "(report delivered via <hc> message)")}`);
+        }
+      }
+
+      return new Text(lines.join("\n"), 0, 0);
+    },
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const parentAddress = process.env.HC_TERMINAL_ID;
@@ -639,7 +879,10 @@ export default function herdrOrchestrator(
       }
 
       const isBatchMode = hasWorkers;
+      const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
+      const killOnTimeout = params.killOnTimeout ?? false;
       const config = loadHarnessConfig(ctx.cwd);
+      const reportsDir = getReportsStorageDir(ctx.cwd, config);
       const focusChild = params.focus ?? false;
 
       const parentThinking =
@@ -652,11 +895,14 @@ export default function herdrOrchestrator(
         reuse: boolean;
         roleSpec: HarnessConfig["roles"][string];
         resolved: ResolvedRoleModel;
+        expectedModel: string;
         termName: string;
         promptAbs?: string;
         nameIgnoredWarning?: string;
         tierFallbackWarning?: string;
         existing: TerminalDetail | null;
+        canReuseExisting: boolean;
+        recreatedReason?: string;
       };
 
       const seenTermNames = new Set<string>();
@@ -680,6 +926,7 @@ export default function herdrOrchestrator(
           ctx.model,
           parentThinking,
         );
+        const expectedModel = `${resolved.provider}/${resolved.model}:${resolved.thinking}`;
         const tierFallbackWarning = resolved.fallbackFromTier
           ? `档位 "${resolved.fallbackFromTier}" 未定义，已自动继承主会话模型 ${resolved.provider}/${resolved.model}`
           : undefined;
@@ -732,11 +979,13 @@ export default function herdrOrchestrator(
           reuse: item.reuse ?? true,
           roleSpec,
           resolved,
+          expectedModel,
           termName,
           promptAbs,
           nameIgnoredWarning,
           tierFallbackWarning,
           existing: null,
+          canReuseExisting: false,
         });
       }
 
@@ -752,6 +1001,14 @@ export default function herdrOrchestrator(
             `终端 "${prepared[i].termName}" (${existing.address}) 正在执行任务（working），已拒绝覆盖发送。请先执行 \`hc wait ${prepared[i].termName}\` 或 \`hc interrupt ${prepared[i].termName}\`。`,
           );
         }
+        const compat = evaluateReuseCompatibility(
+          prepared[i].reuse,
+          prepared[i].role,
+          prepared[i].expectedModel,
+          existing,
+        );
+        prepared[i].canReuseExisting = compat.canReuse;
+        prepared[i].recreatedReason = compat.recreatedReason;
       }
 
       const callProtectedAddresses = new Set<string>();
@@ -759,6 +1016,7 @@ export default function herdrOrchestrator(
         callProtectedAddresses.add(address);
         inFlightAddresses.add(address);
         minTurnByAddress.set(address, initialTurn);
+        idleSinceByAddress.delete(address);
       };
       const releaseCallProtected = () => {
         for (const addr of callProtectedAddresses) {
@@ -768,7 +1026,7 @@ export default function herdrOrchestrator(
       };
 
       for (const item of prepared) {
-        if (item.reuse && item.existing && item.existing.state === "live") {
+        if (item.canReuseExisting && item.existing && item.existing.state === "live") {
           registerInFlight(item.existing.address, item.existing.turn);
         }
       }
@@ -778,15 +1036,20 @@ export default function herdrOrchestrator(
         termName: string;
         childAddress: string;
         reused: boolean;
+        recreatedReason?: string;
         tierId: string;
         model: string;
         layout: string;
         taskFile: string | null;
         initialTurn: number;
+        dispatchedAt: number;
         waitTimeoutDefault: number;
         nameIgnoredWarning?: string;
         tierFallbackWarning?: string;
         status?: "completed" | "timeout" | "aborted";
+        report?: string;
+        reportStatus?: WorkerReportStatus;
+        reportDeliveredVia?: "herdr_report" | "hc_send" | "tail_output";
         reportDeliveredViaHcSend?: boolean;
         waitResult?: Record<string, unknown>;
         tailOutput?: string;
@@ -800,7 +1063,7 @@ export default function herdrOrchestrator(
 
         const existing = item.existing;
         if (existing && existing.state === "live") {
-          if (item.reuse) {
+          if (item.canReuseExisting) {
             const layout = await attachSplitLayout(
               pi,
               config,
@@ -808,8 +1071,18 @@ export default function herdrOrchestrator(
               existing.address,
               item.roleSpec.placement,
               focusChild,
-              { excludeAddresses: inFlightAddresses, minTurnByAddress },
+              {
+                excludeAddresses: inFlightAddresses,
+                minTurnByAddress,
+                idleSinceByAddress,
+              },
             );
+            const dispatchedAt = Date.now();
+            prepareWorkerReportSlot(reportsDir, existing.address, {
+              mode: shouldWait ? "inline" : "send",
+              parentAddress,
+              dispatchedAt,
+            });
             const { messageToSend, taskFile } = buildDispatchPayload(
               ctx.cwd,
               config,
@@ -835,10 +1108,11 @@ export default function herdrOrchestrator(
               childAddress: existing.address,
               reused: true,
               tierId: item.resolved.tierId,
-              model: `${item.resolved.provider}/${item.resolved.model}:${item.resolved.thinking}`,
+              model: item.expectedModel,
               layout,
               taskFile,
               initialTurn: existing.turn,
+              dispatchedAt,
               waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
               nameIgnoredWarning: item.nameIgnoredWarning,
               tierFallbackWarning: item.tierFallbackWarning,
@@ -849,9 +1123,11 @@ export default function herdrOrchestrator(
           const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
           await closeWorkerTerminal(pi, existing, oldPane);
           minTurnByAddress.delete(existing.address);
+          idleSinceByAddress.delete(existing.address);
         } else if (existing) {
           await pi.exec("hc", ["rm", existing.address], { timeout: 2000 });
           minTurnByAddress.delete(existing.address);
+          idleSinceByAddress.delete(existing.address);
         }
 
         const piArgs: string[] = [
@@ -866,12 +1142,30 @@ export default function herdrOrchestrator(
           item.role,
         ];
 
-        if (item.roleSpec.tools && item.roleSpec.tools.length > 0) {
-          piArgs.push("--tools", item.roleSpec.tools.join(","));
+        const toolsArg = resolveCliToolsArg(item.roleSpec.tools);
+        if (toolsArg) {
+          piArgs.push("--tools", toolsArg);
         }
 
         if (item.promptAbs) {
           piArgs.push("--append-system-prompt", item.promptAbs);
+        }
+
+        const labelArgs: string[] = [
+          "--label",
+          `role=${item.role}`,
+          "--label",
+          `writable=${item.roleSpec.writable ? "true" : "false"}`,
+          "--label",
+          `model=${item.expectedModel}`,
+          "--label",
+          `orchestrator.parent=${parentAddress}`,
+        ];
+        if (item.roleSpec.autoCloseOnDone !== undefined) {
+          labelArgs.push("--label", `autoclose=${item.roleSpec.autoCloseOnDone ? "true" : "false"}`);
+        }
+        if (item.roleSpec.keepIdleSeconds !== undefined && item.roleSpec.keepIdleSeconds > 0) {
+          labelArgs.push("--label", `keep_idle_sec=${item.roleSpec.keepIdleSeconds}`);
         }
 
         const runArgs: string[] = [
@@ -881,12 +1175,7 @@ export default function herdrOrchestrator(
           ...(config.layout.notifyParent ? [] : ["--no-notify"]),
           "--name",
           item.termName,
-          "--label",
-          `role=${item.role}`,
-          "--label",
-          `writable=${item.roleSpec.writable ? "true" : "false"}`,
-          "--label",
-          `orchestrator.parent=${parentAddress}`,
+          ...labelArgs,
           "--cwd",
           ctx.cwd,
           ...piArgs,
@@ -930,7 +1219,11 @@ export default function herdrOrchestrator(
           childAddress,
           item.roleSpec.placement,
           focusChild,
-          { excludeAddresses: inFlightAddresses, minTurnByAddress },
+          {
+            excludeAddresses: inFlightAddresses,
+            minTurnByAddress,
+            idleSinceByAddress,
+          },
         );
 
         onUpdate?.({
@@ -942,6 +1235,13 @@ export default function herdrOrchestrator(
           cwd: ctx.cwd,
           timeout: 35000,
           signal,
+        });
+
+        const dispatchedAt = Date.now();
+        prepareWorkerReportSlot(reportsDir, childAddress, {
+          mode: shouldWait ? "inline" : "send",
+          parentAddress,
+          dispatchedAt,
         });
 
         const { messageToSend, taskFile } = buildDispatchPayload(
@@ -970,11 +1270,13 @@ export default function herdrOrchestrator(
           termName: item.termName,
           childAddress,
           reused: false,
+          recreatedReason: item.recreatedReason,
           tierId: item.resolved.tierId,
-          model: `${item.resolved.provider}/${item.resolved.model}:${item.resolved.thinking}`,
+          model: item.expectedModel,
           layout,
           taskFile,
           initialTurn: 0,
+          dispatchedAt,
           waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
           nameIgnoredWarning: item.nameIgnoredWarning,
           tierFallbackWarning: item.tierFallbackWarning,
@@ -995,12 +1297,22 @@ export default function herdrOrchestrator(
           model: w.model,
           layout: w.layout,
           taskFile: w.taskFile,
+          ...(w.recreatedReason ? { recreatedReason: w.recreatedReason } : {}),
           ...(w.nameIgnoredWarning ? { nameIgnoredWarning: w.nameIgnoredWarning } : {}),
           ...(w.tierFallbackWarning ? { tierFallbackWarning: w.tierFallbackWarning } : {}),
         };
         if (status === "dispatched") {
           base.nextStep = `hc wait ${w.termName}`;
           return base;
+        }
+        if (w.report !== undefined) {
+          base.report = w.report;
+        }
+        if (w.reportStatus !== undefined) {
+          base.reportStatus = w.reportStatus;
+        }
+        if (w.reportDeliveredVia !== undefined) {
+          base.reportDeliveredVia = w.reportDeliveredVia;
         }
         base.waitResult = w.waitResult;
         base.reportDeliveredViaHcSend = Boolean(w.reportDeliveredViaHcSend);
@@ -1023,7 +1335,6 @@ export default function herdrOrchestrator(
         hasKnownChildren = true;
         reapedInCurrentTurn = false;
 
-        const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
         if (!shouldWait) {
           releaseCallProtected();
           await refreshFooterStatus(pi, ctx, null, undefined, footerTracker);
@@ -1053,26 +1364,34 @@ export default function herdrOrchestrator(
         const waitSec = Math.max(10, Math.floor(rawWaitTimeout));
         const deadline = Date.now() + waitSec * 1000;
 
-        onUpdate?.({
-          content: [
-            {
-              type: "text",
-              text:
-                dispatched.length === 1
-                  ? `Waiting for ${dispatched[0].termName} (${dispatched[0].childAddress}) up to ${waitSec}s...`
-                  : `Waiting for ${dispatched.length} workers (${dispatched.map((w) => w.termName).join(", ")}) up to ${waitSec}s...`,
+        const emitWaitProgress = () => {
+          const doneCount = dispatched.filter((w) => w.status === "completed").length;
+          const text =
+            dispatched.length === 1
+              ? `Waiting for ${dispatched[0].termName} (${dispatched[0].childAddress}) up to ${waitSec}s...`
+              : doneCount === 0
+                ? `Waiting for ${dispatched.length} workers (${dispatched.map((w) => w.termName).join(", ")}) up to ${waitSec}s...`
+                : `Waiting for workers (${doneCount}/${dispatched.length} completed): ${dispatched
+                    .map((w) => `${w.status === "completed" ? "✓" : "…"} ${w.termName}`)
+                    .join(", ")}`;
+          onUpdate?.({
+            content: [{ type: "text", text }],
+            details: {
+              phase: "wait-done",
+              completed: doneCount,
+              total: dispatched.length,
+              terminals: dispatched.map((w) => ({
+                role: w.role,
+                terminal: w.termName,
+                address: w.childAddress,
+                status: w.status ?? "working",
+              })),
+              waitTimeout: waitSec,
             },
-          ],
-          details: {
-            phase: "wait-done",
-            terminals: dispatched.map((w) => ({
-              role: w.role,
-              terminal: w.termName,
-              address: w.childAddress,
-            })),
-            waitTimeout: waitSec,
-          },
-        });
+          });
+        };
+
+        emitWaitProgress();
 
         const pending = new Map<string, DispatchedWorker>(
           dispatched.map((w) => [w.childAddress, w]),
@@ -1085,10 +1404,67 @@ export default function herdrOrchestrator(
           waitResult: Record<string, unknown>,
         ) => {
           worker.status = "completed";
-          worker.reportDeliveredViaHcSend = false;
-          worker.waitResult = waitResult;
-          worker.tailOutput = (await readTerminalOutput(pi, worker.childAddress, 120)) ?? undefined;
+          const reportPayload = readWorkerReport(
+            reportsDir,
+            worker.childAddress,
+            worker.dispatchedAt,
+          );
+          if (reportPayload) {
+            worker.report = reportPayload.summary;
+            worker.reportStatus = reportPayload.status;
+            worker.reportDeliveredVia = "herdr_report";
+            worker.reportDeliveredViaHcSend = false;
+            worker.waitResult = {
+              ...waitResult,
+              message: reportPayload.summary,
+              reportStatus: reportPayload.status,
+            };
+          } else {
+            worker.reportDeliveredVia = "tail_output";
+            worker.reportDeliveredViaHcSend = false;
+            worker.waitResult = waitResult;
+            worker.tailOutput = (await readTerminalOutput(pi, worker.childAddress, 120)) ?? undefined;
+          }
           pending.delete(worker.childAddress);
+        };
+
+        const markTimedOutWorkers = async (baseWaitResult: Record<string, unknown>) => {
+          const timedOut = Array.from(pending.values());
+          pending.clear();
+          await Promise.all(
+            timedOut.map(async (w) => {
+              w.status = "timeout";
+              w.reportDeliveredViaHcSend = false;
+              const reportPayload = readWorkerReport(reportsDir, w.childAddress, w.dispatchedAt);
+              if (reportPayload) {
+                w.report = reportPayload.summary;
+                w.reportStatus = reportPayload.status;
+                w.reportDeliveredVia = "herdr_report";
+              } else {
+                w.tailOutput = (await readTerminalOutput(pi, w.childAddress, 120)) ?? undefined;
+              }
+              w.waitResult = {
+                ...baseWaitResult,
+                reason: "timeout",
+                ...(killOnTimeout ? { killedOnTimeout: true } : {}),
+              };
+            }),
+          );
+          if (killOnTimeout && timedOut.length > 0) {
+            const tabCtx = await getTabPaneContext(pi, parentAddress);
+            for (const w of timedOut) {
+              const detail = await getTerminal(pi, w.childAddress, 2000);
+              const paneId = tabCtx?.allPaneByTerminal.get(w.childAddress);
+              if (detail) {
+                await closeWorkerTerminal(pi, detail, paneId);
+              } else {
+                await pi.exec("hc", ["kill", w.childAddress], { timeout: 2000 });
+                await pi.exec("hc", ["rm", w.childAddress], { timeout: 2000 });
+              }
+              minTurnByAddress.delete(w.childAddress);
+              idleSinceByAddress.delete(w.childAddress);
+            }
+          }
         };
 
         const checkOtherPendingFinished = async (skipAddr?: string) => {
@@ -1117,12 +1493,7 @@ export default function herdrOrchestrator(
 
           const remMs = deadline - Date.now();
           if (remMs <= 0) {
-            for (const w of pending.values()) {
-              w.status = "timeout";
-              w.reportDeliveredViaHcSend = false;
-              w.waitResult = { reason: "timeout" };
-            }
-            pending.clear();
+            await markTimedOutWorkers({ reason: "timeout" });
             break;
           }
 
@@ -1173,34 +1544,40 @@ export default function herdrOrchestrator(
           }
 
           if (reason === "timeout") {
-            for (const w of pending.values()) {
-              w.status = "timeout";
-              w.reportDeliveredViaHcSend = false;
-              w.waitResult = waitResult;
-            }
-            pending.clear();
+            await markTimedOutWorkers(waitResult);
             break;
           }
 
           if (reason === "message") {
-            const from = typeof waitResult.from === "string" ? waitResult.from : undefined;
-            let matched: DispatchedWorker | undefined;
-            if (from) {
-              matched =
-                pending.get(from) ??
-                Array.from(pending.values()).find((w) => w.termName === from);
-            }
+            const from = typeof waitResult.from === "string" ? waitResult.from.trim() : "";
+            const matched = from
+              ? (pending.get(from) ??
+                Array.from(pending.values()).find((w) => w.termName === from))
+              : undefined;
 
             if (matched) {
               matched.status = "completed";
-              matched.reportDeliveredViaHcSend = true;
-              matched.waitResult = waitResult;
+              const reportPayload = readWorkerReport(
+                reportsDir,
+                matched.childAddress,
+                matched.dispatchedAt,
+              );
+              if (reportPayload) {
+                matched.report = reportPayload.summary;
+                matched.reportStatus = reportPayload.status;
+                matched.reportDeliveredVia = "herdr_report";
+                matched.reportDeliveredViaHcSend = true;
+                matched.waitResult = {
+                  ...waitResult,
+                  message: reportPayload.summary,
+                  reportStatus: reportPayload.status,
+                };
+              } else {
+                matched.reportDeliveredVia = "hc_send";
+                matched.reportDeliveredViaHcSend = true;
+                matched.waitResult = waitResult;
+              }
               pending.delete(matched.childAddress);
-            } else if (!from && dispatched.length === 1 && pending.has(targetAddr)) {
-              targetWorker.status = "completed";
-              targetWorker.reportDeliveredViaHcSend = true;
-              targetWorker.waitResult = waitResult;
-              pending.delete(targetAddr);
             } else {
               await checkOtherPendingFinished();
             }
@@ -1209,10 +1586,17 @@ export default function herdrOrchestrator(
             await checkOtherPendingFinished(targetAddr);
           }
 
+          if (pending.size < pendingBefore && dispatched.length > 1 && pending.size > 0) {
+            emitWaitProgress();
+          }
+
           if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
             const detail = await getTerminal(pi, targetAddr, 2000);
             if (isWorkerFinished(detail, targetWorker.initialTurn)) {
               await settleWorkerFromStatus(targetWorker, waitResult);
+              if (dispatched.length > 1 && pending.size > 0) {
+                emitWaitProgress();
+              }
             } else {
               await sleep(200);
             }
@@ -1222,8 +1606,9 @@ export default function herdrOrchestrator(
         releaseCallProtected();
 
         const anyCompleted = dispatched.some((w) => w.status === "completed");
+        const anyKilledTimeout = killOnTimeout && dispatched.some((w) => w.status === "timeout");
         let remaining: TerminalDetail[] | null = null;
-        if (anyCompleted) {
+        if (anyCompleted || anyKilledTimeout) {
           remaining = await autoReapIfNeeded(ctx);
           reapedInCurrentTurn = remaining !== null && remaining.length === 0;
         }
@@ -1302,6 +1687,13 @@ export default function herdrOrchestrator(
           return true;
         });
 
+        try {
+          const cfg = loadHarnessConfig(ctx.cwd);
+          pruneTaskStorageDir(getTaskStorageDir(ctx.cwd, cfg), cfg.layout.maxTaskFiles ?? 60);
+        } catch {
+          // Ignore non-fatal storage GC errors
+        }
+
         if (candidates.length === 0) {
           ctx.ui.notify(
             includeWritable
@@ -1319,6 +1711,7 @@ export default function herdrOrchestrator(
           if (paneId) closedPaneIds.add(paneId);
           await closeWorkerTerminal(pi, c, paneId);
           minTurnByAddress.delete(c.address);
+          idleSinceByAddress.delete(c.address);
         }
         if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
@@ -1327,7 +1720,10 @@ export default function herdrOrchestrator(
         }
         const remaining = await listChildTerminals(pi, parentAddress, true);
         hasKnownChildren = remaining.length > 0;
-        if (!hasKnownChildren) clearDeferredReap();
+        if (!hasKnownChildren) {
+          clearDeferredReap();
+          clearKeepIdleTimer();
+        }
         await refreshFooterStatus(pi, ctx, null, remaining, footerTracker);
         ctx.ui.notify(
           `已清理 ${candidates.length} 个子终端: ${candidates.map((c) => c.name ?? c.address).join(", ")}`,
@@ -1358,6 +1754,7 @@ export default function herdrOrchestrator(
           if (paneId) closedPaneIds.add(paneId);
           await closeWorkerTerminal(pi, c, paneId);
           minTurnByAddress.delete(c.address);
+          idleSinceByAddress.delete(c.address);
         }
         if (tabCtx && focusStatus?.focusedPane && closedPaneIds.has(focusStatus.focusedPane)) {
           await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
@@ -1366,7 +1763,10 @@ export default function herdrOrchestrator(
         }
         const remaining = await listChildTerminals(pi, parentAddress, true);
         hasKnownChildren = remaining.length > 0;
-        if (!hasKnownChildren) clearDeferredReap();
+        if (!hasKnownChildren) {
+          clearDeferredReap();
+          clearKeepIdleTimer();
+        }
         await refreshFooterStatus(pi, ctx, null, remaining, footerTracker);
         ctx.ui.notify(
           `已终止并移除: ${targets.map((c) => c.name ?? c.address).join(", ")}`,

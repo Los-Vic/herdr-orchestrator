@@ -110,6 +110,8 @@ export function formatRolesList(
       if (spec.tools && spec.tools.length > 0) extras.push(`tools=${spec.tools.join(",")}`);
       if (spec.maxTurnsHint !== undefined) extras.push(`turns<=${spec.maxTurnsHint}`);
       if (spec.waitTimeout !== undefined) extras.push(`timeout=${spec.waitTimeout}s`);
+      if (spec.keepIdleSeconds !== undefined) extras.push(`keepIdle=${spec.keepIdleSeconds}s`);
+      else if (spec.autoCloseOnDone !== undefined) extras.push(`autoClose=${spec.autoCloseOnDone}`);
       const extraPart = extras.length > 0 ? ` | ${extras.join(" ")}` : "";
       lines.push(
         `- ${roleId} [${source}] -> ${modelSummary} | ${access} | ${concurrency} | term=${spec.terminal} | ${spec.placement}${extraPart}`,
@@ -150,6 +152,8 @@ export function formatRoleDetail(
     `tools: ${spec.tools && spec.tools.length > 0 ? spec.tools.join(", ") : "(默认全部工具)"}`,
     `maxTurnsHint: ${spec.maxTurnsHint ?? "(不限制)"}`,
     `waitTimeout: ${spec.waitTimeout !== undefined ? `${spec.waitTimeout}s` : `(默认 ${loaded.config.layout.defaultWaitTimeout}s)`}`,
+    `autoCloseOnDone: ${spec.autoCloseOnDone !== undefined ? String(spec.autoCloseOnDone) : `(沿用全局 ${loaded.config.layout.autoCloseOnDone})`}`,
+    `keepIdleSeconds: ${spec.keepIdleSeconds !== undefined ? `${spec.keepIdleSeconds}s` : "(不保留，按 autoCloseOnDone 回收)"}`,
     `prompt: ${spec.prompt ?? "(无)"}`,
     `allowGitCommit: ${Boolean(spec.allowGitCommit)}`,
     `allowNestedDispatch: ${Boolean(spec.allowNestedDispatch)}`,
@@ -572,6 +576,8 @@ async function handleEditRole(
     const labelTools = `工具权限: ${draft.tools && draft.tools.length > 0 ? draft.tools.join(", ") : "(默认全部)"}`;
     const labelTurns = `轮次预算 (maxTurnsHint): ${draft.maxTurnsHint ?? "(不限制)"}`;
     const labelTimeout = `超时 (waitTimeout): ${draft.waitTimeout !== undefined ? `${draft.waitTimeout}s` : "(默认)"}`;
+    const labelAutoClose = `完工自动关窗 (autoCloseOnDone): ${draft.autoCloseOnDone !== undefined ? String(draft.autoCloseOnDone) : "(沿用全局)"}`;
+    const labelKeepIdle = `空闲保活复用 (keepIdleSeconds): ${draft.keepIdleSeconds !== undefined ? `${draft.keepIdleSeconds}s` : "(关闭)"}`;
     const labelPrompt = `提示词文件 (prompt): ${draft.prompt ?? "(无)"}`;
     const labelGit = `允许 git 提交 (allowGitCommit): ${Boolean(draft.allowGitCommit)}`;
     const labelNested = `允许嵌套派发 (allowNestedDispatch): ${Boolean(draft.allowNestedDispatch)}`;
@@ -589,6 +595,8 @@ async function handleEditRole(
       labelTools,
       labelTurns,
       labelTimeout,
+      labelAutoClose,
+      labelKeepIdle,
       labelPrompt,
       labelGit,
       labelNested,
@@ -701,6 +709,45 @@ async function handleEditRole(
         } else {
           draft.waitTimeout = parsed ?? undefined;
           dirty.waitTimeout = parsed;
+        }
+      }
+    } else if (choice === labelAutoClose) {
+      const optInherit = `沿用全局默认 (${loaded.config.layout.autoCloseOnDone})`;
+      const optTrue = "true（任务结束后立即关闭窗格）";
+      const optFalse = "false（任务结束后保留空闲窗格供复用）";
+      const val = await ctx.ui.select(`为 "${roleId}" 选择完工自动关窗策略:`, [
+        optInherit,
+        optTrue,
+        optFalse,
+      ]);
+      if (val) {
+        if (val === optInherit) {
+          draft.autoCloseOnDone = undefined;
+          dirty.autoCloseOnDone = null;
+        } else {
+          const flag = val === optTrue;
+          draft.autoCloseOnDone = flag;
+          dirty.autoCloseOnDone = flag;
+        }
+      }
+    } else if (choice === labelKeepIdle) {
+      const val = await ctx.ui.input(
+        "输入空闲保活秒数 keepIdleSeconds（正整数如 180 表示保留 3 分钟供热复用，留空或 0 关闭）:",
+        draft.keepIdleSeconds !== undefined ? String(draft.keepIdleSeconds) : "",
+      );
+      if (val !== undefined) {
+        const trimmed = val.trim();
+        if (!trimmed || trimmed === "0") {
+          draft.keepIdleSeconds = undefined;
+          dirty.keepIdleSeconds = null;
+        } else {
+          const parsed = parseOptionalInt(trimmed, 1);
+          if (parsed === "invalid") {
+            ctx.ui.notify("keepIdleSeconds 须为 >= 1 的整数（或留空/0 关闭）。", "warning");
+          } else {
+            draft.keepIdleSeconds = parsed ?? undefined;
+            dirty.keepIdleSeconds = parsed;
+          }
         }
       }
     } else if (choice === labelPrompt) {

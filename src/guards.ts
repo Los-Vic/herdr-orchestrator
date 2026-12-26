@@ -1,20 +1,38 @@
 import path from "node:path";
 import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { getAgentDir, getTaskStorageDir, loadHarnessConfig } from "./config.ts";
-import { getTerminal, listChildTerminals } from "./herdr-cli.ts";
+import {
+  type HarnessConfig,
+  getAgentDir,
+  getTaskStorageDir,
+  loadHarnessConfigCached,
+} from "./config.ts";
+import { type TerminalDetail, getTerminal, listChildTerminals } from "./herdr-cli.ts";
 
 const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
 const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n]|\$\(|\`)\s*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
+const GIT_GLOBAL_OPTS = String.raw`(?:-C\s+\S+\s+|-c\s+\S+\s+|--(?:no-pager|git-dir=\S+|work-tree=\S+)\s+)*`;
 
 const GIT_MUTATION_RE = new RegExp(
-  `${CMD_START}git(?:\\.exe)?\\s+(?:-C\\s+\\S+\\s+)*(?:commit|push|merge|rebase|reset|cherry-pick|tag)\\b`,
+  `${CMD_START}git(?:\\.exe)?\\s+${GIT_GLOBAL_OPTS}(?:commit|push|merge|rebase|reset|cherry-pick|revert|tag|checkout|restore|clean|stash|apply|am)\\b`,
   "i",
 );
 const NESTED_HC_RUN_RE = new RegExp(`${CMD_START}hc(?:\\.exe)?\\s+run\\b`, "i");
-const NESTED_HERDR_OPEN_RE = new RegExp(
-  `${CMD_START}herdr-app(?:\\.exe)?\\s+do\\s+(?:terminal\\.open|pane\\.split|tab\\.new|space\\.new)\\b`,
+const HC_FILE_MUTATION_RE = new RegExp(
+  `${CMD_START}hc(?:\\.exe)?\\s+file\\s+(?:write|edit)\\b`,
   "i",
 );
+const HC_TERMINAL_CONTROL_RE = new RegExp(
+  `${CMD_START}hc(?:\\.exe)?\\s+(?:kill|rm|interrupt)\\b`,
+  "i",
+);
+const NESTED_HERDR_OPEN_RE = new RegExp(
+  `${CMD_START}herdr-app(?:\\.exe)?\\s+do\\s+(?:terminal\\.open|pane\\.split|pane\\.close|tab\\.new|tab\\.close|space\\.new)\\b`,
+  "i",
+);
+
+export interface OrchestratorGuardOptions {
+  hasMaybeActiveChildren?: () => boolean;
+}
 
 const HEREDOC_OP_RE = /^<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\([^\s;&|<>()'"]+)|([^\s;&|<>()'"]+))/;
 
@@ -219,14 +237,44 @@ function extractShellCommand(event: { toolName: string; input: unknown }): strin
   return null;
 }
 
+async function findActiveWritableChild(
+  pi: ExtensionAPI,
+  config: HarnessConfig,
+  parentAddress: string,
+): Promise<TerminalDetail | undefined> {
+  const writableRoles = Object.values(config.roles).filter((r) => r.writable);
+  if (writableRoles.length === 0) return undefined;
+
+  const hasNonSingletonWritable = writableRoles.some((r) => !r.singleton);
+  if (!hasNonSingletonWritable) {
+    const uniqueNames = [...new Set(writableRoles.map((r) => r.terminal))];
+    const details = await Promise.all(uniqueNames.map((name) => getTerminal(pi, name, 1500)));
+    const byName = details.find(
+      (d): d is TerminalDetail =>
+        d !== null &&
+        d.state === "live" &&
+        d.agentStatus === "working" &&
+        (d.parent === parentAddress || d.labels["orchestrator.parent"] === parentAddress),
+    );
+    if (byName) return byName;
+    return undefined;
+  }
+
+  const children = await listChildTerminals(pi, parentAddress, false);
+  return children.find(
+    (d) => d.state === "live" && d.agentStatus === "working" && d.labels.writable === "true",
+  );
+}
+
 export function registerOrchestratorGuards(
   pi: ExtensionAPI,
   currentRole: string | null,
+  options?: OrchestratorGuardOptions,
 ): void {
   pi.on("tool_call", async (event, ctx) => {
-    let config;
+    let config: HarnessConfig;
     try {
-      config = loadHarnessConfig(ctx.cwd);
+      config = loadHarnessConfigCached(ctx.cwd);
     } catch {
       return;
     }
@@ -247,21 +295,33 @@ export function registerOrchestratorGuards(
       const cmd = extractShellCommand(event);
       if (cmd) {
         const scannedCmd = stripShellDataPayloads(cmd);
-        if (!roleSpec?.allowGitCommit && GIT_MUTATION_RE.test(scannedCmd)) {
+        if (!roleSpec?.writable && HC_FILE_MUTATION_RE.test(scannedCmd)) {
           return {
             block: true,
-            reason: `子角色会话 "${currentRole}" 禁止执行提交或历史变更类 Git 命令；请由主会话审查后提交。`,
+            reason: `当前会话角色 "${currentRole}" 为只读权限（writable: false），禁止通过 \`hc file write/edit\` 修改文件。`,
           };
         }
 
-        if (
-          !roleSpec?.allowNestedDispatch &&
-          (NESTED_HC_RUN_RE.test(scannedCmd) || NESTED_HERDR_OPEN_RE.test(scannedCmd))
-        ) {
+        if (!roleSpec?.allowGitCommit && GIT_MUTATION_RE.test(scannedCmd)) {
           return {
             block: true,
-            reason: `子角色会话 "${currentRole}" 禁止嵌套派生新的子终端；如需额外角色支持请用 hc send 回报父会话。`,
+            reason: `子角色会话 "${currentRole}" 禁止执行提交、工作区回滚或历史变更类 Git 命令；请由主会话审查后执行。`,
           };
+        }
+
+        if (!roleSpec?.allowNestedDispatch) {
+          if (NESTED_HC_RUN_RE.test(scannedCmd) || NESTED_HERDR_OPEN_RE.test(scannedCmd)) {
+            return {
+              block: true,
+              reason: `子角色会话 "${currentRole}" 禁止嵌套派生或关闭分屏终端；如需额外角色支持请用 herdr_report 回报父会话。`,
+            };
+          }
+          if (HC_TERMINAL_CONTROL_RE.test(scannedCmd)) {
+            return {
+              block: true,
+              reason: `子角色会话 "${currentRole}" 禁止执行 hc kill/rm/interrupt 控制其它终端。`,
+            };
+          }
         }
       }
       return;
@@ -270,6 +330,10 @@ export function registerOrchestratorGuards(
     // 2. Parent session single-writer collision lock
     const parentAddress = process.env.HC_TERMINAL_ID;
     if (!parentAddress) return;
+
+    if (options?.hasMaybeActiveChildren && !options.hasMaybeActiveChildren()) {
+      return;
+    }
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
       const targetAbs = path.resolve(ctx.cwd, event.input.path.replace(/^@/, ""));
@@ -280,43 +344,31 @@ export function registerOrchestratorGuards(
         return;
       }
 
-      const writableRoles = Object.values(config.roles).filter((r) => r.writable);
-      if (writableRoles.length === 0) return;
+      const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
+      if (activeWriter) {
+        const label = activeWriter.name ?? activeWriter.address;
+        return {
+          block: true,
+          reason:
+            `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在工作中，` +
+            `已拦截主会话并发修改文件。请先执行 hc wait ${label} 或 hc interrupt ${label}。`,
+        };
+      }
+      return;
+    }
 
-      const hasNonSingletonWritable = writableRoles.some((r) => !r.singleton);
-      if (!hasNonSingletonWritable) {
-        const uniqueNames = [...new Set(writableRoles.map((r) => r.terminal))];
-        const details = await Promise.all(
-          uniqueNames.map((name) => getTerminal(pi, name, 1500)),
-        );
-        const activeWriter = details.find(
-          (d) =>
-            d !== null &&
-            d.state === "live" &&
-            d.agentStatus === "working" &&
-            (d.parent === parentAddress || d.labels["orchestrator.parent"] === parentAddress),
-        );
+    const parentCmd = extractShellCommand(event);
+    if (parentCmd) {
+      const scannedCmd = stripShellDataPayloads(parentCmd);
+      if (GIT_MUTATION_RE.test(scannedCmd)) {
+        const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
         if (activeWriter) {
           const label = activeWriter.name ?? activeWriter.address;
           return {
             block: true,
             reason:
-              `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在工作中，` +
-              `已拦截主会话并发修改文件。请先执行 hc wait ${label} 或 hc interrupt ${label}。`,
-          };
-        }
-      } else {
-        const children = await listChildTerminals(pi, parentAddress, false);
-        const activeWriter = children.find(
-          (d) => d.state === "live" && d.agentStatus === "working" && d.labels.writable === "true",
-        );
-        if (activeWriter) {
-          const label = activeWriter.name ?? activeWriter.address;
-          return {
-            block: true,
-            reason:
-              `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在工作中，` +
-              `已拦截主会话并发修改文件。请先执行 hc wait ${label} 或 hc interrupt ${label}。`,
+              `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在修改工作区，` +
+              `已拦截主会话并发执行变更类 Git 命令。请先等待其完成或执行 hc interrupt ${label}。`,
           };
         }
       }

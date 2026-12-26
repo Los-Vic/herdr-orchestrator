@@ -39,6 +39,8 @@ export interface RoleSpec {
   prompt?: string;
   maxTurnsHint?: number;
   waitTimeout?: number;
+  autoCloseOnDone?: boolean;
+  keepIdleSeconds?: number;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
 }
@@ -139,6 +141,7 @@ export interface LayoutConfig {
   taskFileLineThreshold: number;
   defaultWaitTimeout: number;
   autoCloseOnDone: boolean;
+  maxTaskFiles?: number;
   notifyParent?: boolean;
   taskDir?: string;
 }
@@ -162,6 +165,8 @@ export interface PartialRoleSpec {
   prompt?: string | null;
   maxTurnsHint?: number | null;
   waitTimeout?: number | null;
+  autoCloseOnDone?: boolean | null;
+  keepIdleSeconds?: number | null;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
 }
@@ -188,9 +193,46 @@ export function readRawHarnessFile(filePath: string): RawHarnessFile {
   return parsed ?? {};
 }
 
+interface ConfigCacheEntry {
+  cwd: string;
+  agentDir: string;
+  globalSig: string;
+  projectSig: string;
+  envSig: string;
+  config: HarnessConfig;
+}
+
+let cachedHarnessEntry: ConfigCacheEntry | null = null;
+
+export function invalidateHarnessConfigCache(): void {
+  cachedHarnessEntry = null;
+}
+
+function getFileStatSig(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function getEnvTierSig(): string {
+  const prefix = "PI_HARNESS_TIER_";
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith(prefix) && v?.trim()) {
+      parts.push(`${k}=${v.trim()}`);
+    }
+  }
+  parts.sort();
+  return parts.join("|");
+}
+
 export function writeRawHarnessFile(filePath: string, data: RawHarnessFile): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  invalidateHarnessConfigCache();
 }
 
 export function getTaskStorageDir(cwd: string, config: HarnessConfig): string {
@@ -200,6 +242,74 @@ export function getTaskStorageDir(cwd: string, config: HarnessConfig): string {
   const baseName = path.basename(cwd).replace(/[^a-zA-Z0-9_-]/g, "_") || "workspace";
   const shortHash = crypto.createHash("sha1").update(path.resolve(cwd)).digest("hex").slice(0, 8);
   return path.join(getAgentDir(), "herdr-tasks", `${baseName}-${shortHash}`);
+}
+
+export function getReportsStorageDir(cwd: string, config: HarnessConfig): string {
+  return path.join(getTaskStorageDir(cwd, config), "reports");
+}
+
+export function shouldAutoCloseRole(
+  roleSpec: RoleSpec | undefined,
+  config: HarnessConfig,
+): boolean {
+  return roleSpec?.autoCloseOnDone ?? config.layout.autoCloseOnDone;
+}
+
+function pruneDirectoryFiles(
+  dirPath: string,
+  extFilter: (name: string) => boolean,
+  maxKeep: number,
+  minAgeMs: number,
+): number {
+  if (!fs.existsSync(dirPath)) return 0;
+  const now = Date.now();
+  let entries: Array<{ fullPath: string; mtimeMs: number }> = [];
+  try {
+    for (const dirent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!dirent.isFile() || !extFilter(dirent.name)) continue;
+      const fullPath = path.join(dirPath, dirent.name);
+      try {
+        const st = fs.statSync(fullPath);
+        entries.push({ fullPath, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore transient concurrent removals
+      }
+    }
+  } catch {
+    return 0;
+  }
+
+  if (entries.length <= maxKeep) return 0;
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  for (let i = maxKeep; i < entries.length; i++) {
+    const item = entries[i];
+    if (now - item.mtimeMs < minAgeMs) continue;
+    try {
+      fs.unlinkSync(item.fullPath);
+      removed += 1;
+    } catch {
+      // Ignore concurrent cleanup errors
+    }
+  }
+  return removed;
+}
+
+export function pruneTaskStorageDir(
+  taskDir: string,
+  maxTaskFiles = 60,
+  minAgeMs = 10 * 60 * 1000,
+): number {
+  const cap = Math.max(5, Math.floor(maxTaskFiles));
+  let removed = 0;
+  removed += pruneDirectoryFiles(taskDir, (name) => name.endsWith(".md"), cap, minAgeMs);
+  removed += pruneDirectoryFiles(
+    path.join(taskDir, "reports"),
+    (name) => name.endsWith(".json"),
+    cap * 2,
+    minAgeMs,
+  );
+  return removed;
 }
 
 export function detectCurrentRole(argv: readonly string[] = process.argv): string | null {
@@ -255,6 +365,13 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     }
     if (typeof layer.layout.autoCloseOnDone === "boolean") {
       target.layout.autoCloseOnDone = layer.layout.autoCloseOnDone;
+    }
+    if (
+      typeof layer.layout.maxTaskFiles === "number" &&
+      Number.isFinite(layer.layout.maxTaskFiles) &&
+      layer.layout.maxTaskFiles >= 5
+    ) {
+      target.layout.maxTaskFiles = Math.floor(layer.layout.maxTaskFiles);
     }
     if (typeof layer.layout.notifyParent === "boolean") {
       target.layout.notifyParent = layer.layout.notifyParent;
@@ -369,6 +486,28 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         waitTimeout = prev?.waitTimeout;
       }
 
+      let autoCloseOnDone: boolean | undefined;
+      if (spec.autoCloseOnDone === null) {
+        autoCloseOnDone = undefined;
+      } else if (typeof spec.autoCloseOnDone === "boolean") {
+        autoCloseOnDone = spec.autoCloseOnDone;
+      } else {
+        autoCloseOnDone = prev?.autoCloseOnDone;
+      }
+
+      let keepIdleSeconds: number | undefined;
+      if (spec.keepIdleSeconds === null || spec.keepIdleSeconds === 0) {
+        keepIdleSeconds = undefined;
+      } else if (
+        typeof spec.keepIdleSeconds === "number" &&
+        Number.isFinite(spec.keepIdleSeconds) &&
+        spec.keepIdleSeconds >= 1
+      ) {
+        keepIdleSeconds = Math.floor(spec.keepIdleSeconds);
+      } else {
+        keepIdleSeconds = prev?.keepIdleSeconds;
+      }
+
       const description =
         spec.description === null ? undefined : (spec.description ?? prev?.description);
       const prompt = spec.prompt === null ? undefined : (spec.prompt ?? prev?.prompt);
@@ -385,6 +524,8 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         prompt,
         maxTurnsHint,
         waitTimeout,
+        autoCloseOnDone,
+        keepIdleSeconds,
         allowGitCommit: spec.allowGitCommit ?? prev?.allowGitCommit ?? false,
         allowNestedDispatch: spec.allowNestedDispatch ?? prev?.allowNestedDispatch ?? false,
       };
@@ -436,6 +577,7 @@ function createBaseConfig(): HarnessConfig {
       taskFileLineThreshold: 40,
       defaultWaitTimeout: 600,
       autoCloseOnDone: true,
+      maxTaskFiles: 60,
       notifyParent: false,
     },
     tiers: {},
@@ -513,6 +655,38 @@ export function loadHarnessConfigWithSources(cwd: string): HarnessConfigWithSour
 
 export function loadHarnessConfig(cwd: string): HarnessConfig {
   return loadHarnessConfigWithSources(cwd).config;
+}
+
+export function loadHarnessConfigCached(cwd: string): HarnessConfig {
+  const resolvedCwd = path.resolve(cwd);
+  const agentDir = getAgentDir();
+  const globalFile = getConfigFilePath(resolvedCwd, "global");
+  const projectFile = getConfigFilePath(resolvedCwd, "project");
+  const globalSig = getFileStatSig(globalFile);
+  const projectSig = getFileStatSig(projectFile);
+  const envSig = getEnvTierSig();
+
+  if (
+    cachedHarnessEntry &&
+    cachedHarnessEntry.cwd === resolvedCwd &&
+    cachedHarnessEntry.agentDir === agentDir &&
+    cachedHarnessEntry.globalSig === globalSig &&
+    cachedHarnessEntry.projectSig === projectSig &&
+    cachedHarnessEntry.envSig === envSig
+  ) {
+    return cachedHarnessEntry.config;
+  }
+
+  const config = loadHarnessConfigWithSources(resolvedCwd).config;
+  cachedHarnessEntry = {
+    cwd: resolvedCwd,
+    agentDir,
+    globalSig,
+    projectSig,
+    envSig,
+    config,
+  };
+  return config;
 }
 
 export function resolveRoleModel(

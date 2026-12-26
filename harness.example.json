@@ -18,7 +18,8 @@
     "taskFileThreshold": 2500,
     "taskFileLineThreshold": 40,
     "defaultWaitTimeout": 600,
-    "autoCloseOnDone": true
+    "autoCloseOnDone": true,
+    "maxTaskFiles": 60
   },
   "tiers": {
     "deep": {

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] - 2026-12-26
+
+- Added `herdr_report` terminating tool (`terminate: true`, `src/report.ts`) for sub-agent sessions and auto-injected `herdr_report` into explicit `--tools` allowlists (`resolveCliToolsArg`):
+  - In synchronous `wait: true` mode, reports are persisted atomically and returned inline (`report`, `reportStatus`, `waitResult.message`) inside a single `herdr_dispatch` result — eliminating multi-worker `<hc>` message queue lag, bash double-quote backtick/`$VAR` command-substitution loss, and extra closing LLM turns.
+  - In asynchronous `wait: false` mode, `herdr_report` delivers verbatim summaries via `hc send <parent> -- <summary>` argv execution without shell parsing.
+- Added role-level `autoCloseOnDone` override, `keepIdleSeconds` idle-TTL pane retention (with automatic timer reaping and `/roles` editor support), and model/role drift detection (`recreatedReason`) when reusing existing worker terminals.
+- Added `stat`-backed config caching (`loadHarnessConfigCached`) and zero-child short-circuiting in `registerOrchestratorGuards` so parent edits incur zero `hc` subprocess spawns when no workers are active; hardened Git/Herdr guards to block `checkout|restore|clean|stash|apply|am|revert`, `hc file write|edit`, cross-terminal `hc kill|rm|interrupt`, and concurrent parent Git mutations while a writable worker is running.
+- Improved `herdr_dispatch` wait-loop diagnostics and UX: captured `tailOutput` on `timeout`, added optional `killOnTimeout`, ignored unattributed parent terminal messages during single-worker waits, checked `waitForTerminalPane` result in `adoptTerminalWithLabels`, added incremental batch `onUpdate` progress, added custom TUI `renderCall` / `renderResult` components (`@earendil-works/pi-tui`), and added `pruneTaskStorageDir` (`layout.maxTaskFiles`, default `60`).
+
 ## [0.4.1] - 2026-12-25
 
 - Added a serialized background deferred reaper (`DEFAULT_DEFERRED_REAP_DELAYS_MS`) so sub-agents that report early via `hc send` (`reason: "message"`) while still streaming their closing turn are automatically closed and removed from the parent footer as soon as their turn settles, without killing them mid-turn.

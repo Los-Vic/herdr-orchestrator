@@ -4,14 +4,15 @@
 
 ## 功能概览
 
-- **`herdr_dispatch` 工具**：内置 `implementer`、`scout`、`reviewer` 三个开箱即用预设角色（无需手动创建 `harness.json` 即可启动），未配置对应 `tiers` 或设为 `"inherit"` 时自动继承主会话模型与 thinking；支持单任务 `wait: true` 同步等待，以及 `workers` 数组一次并行派发并默认同步汇聚等待。
-- **Master-Stack 分屏布局**：自动将子终端排布到右侧分屏栈（超出 `maxStackPanes` 时优先回收空闲只读窗格，否则回落到新 Tab），并支持任务完成后自动清理（`autoCloseOnDone`）。
-- **长任务落盘**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时，自动写入 Markdown 任务单并指示子 Agent 读取执行，避免终端输入截断。
+- **`herdr_dispatch` 工具**：内置 `implementer`、`scout`、`reviewer` 三个开箱即用预设角色（无需手动创建 `harness.json` 即可启动），未配置对应 `tiers` 或设为 `"inherit"` 时自动继承主会话模型与 thinking；支持单任务 `wait: true` 同步等待、`workers` 数组并发派发与同步内联报告汇聚、超时诊断（`tailOutput` / `killOnTimeout`）以及自定义 TUI 进度/卡片渲染。
+- **`herdr_report` 子角色终止回报工具**：子角色会话内置 `herdr_report({ summary, status })`（`terminate: true`），`wait: true` 时通过本地报告槽位原子内联回传父会话（彻底避免并发多条 `<hc>` 队列跨轮滞留、Bash 双引号反引号吞字及多余收尾 LLM 轮次），`wait: false` 时自动按进程参数数组直传 `hc send`。
+- **Master-Stack 分屏与角色级热复用保活**：自动将子终端排布到右侧分屏栈，支持全局或角色级 `autoCloseOnDone` 与空闲保活窗口 `keepIdleSeconds`（超时自动关窗回收），并在复用前自动检测模型/角色漂移重建。
+- **长任务落盘与自动清理**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时自动写入 Markdown 任务单，并按 `layout.maxTaskFiles` 自动清理过期历史任务单与报告文件。
 - **轮次预算提示**：角色配置 `maxTurnsHint` 时，自动向任务文本注入聚焦收口提示（任务已含预算提示时自动去重）。
-- **多层安全护栏**：
-  - 只读角色拦截 `write` / `edit`
-  - 子角色默认拦截 `git commit/push/merge/rebase/reset/...` 与嵌套派生子终端
-  - 主会话**单写者防撞锁**：当可写子终端正在工作时，拦截主会话对工作区文件的并发修改
+- **多层安全护栏（带配置缓存与零子终端短路）**：
+  - 只读角色拦截 `write` / `edit` 与 `hc file write/edit`
+  - 子角色默认拦截历史/工作区变更类 Git 命令（`commit/push/merge/rebase/reset/checkout/restore/clean/stash/...`）与嵌套派生/跨终端 `hc kill/rm/interrupt`
+  - 主会话**单写者防撞锁**：无活跃子终端时零外部进程开销短路放行；当可写子终端正在工作时，拦截主会话并发文件修改与变更类 Git 命令
 - **快捷斜杠命令**：
   - `/roles [list | show <id> | add [id] | edit [id] | remove [id] | reset [id] | tiers | init [global|project]]`：交互式查看、增删改、恢复内置角色、管理模型档位（`tiers`）与一键初始化 `harness.json`
   - 动态模型档位切换（默认 `/plan`、`/deep`、`/exec`，可在末尾追加 thinking 等级如 `/plan high`）
@@ -34,7 +35,7 @@
 pi install git:github.com/Los-Vic/herdr-orchestrator
 
 # 锁定到指定版本 tag
-pi install git:github.com/Los-Vic/herdr-orchestrator@v0.4.1
+pi install git:github.com/Los-Vic/herdr-orchestrator@v0.5.0
 ```
 
 临时试用（不写入配置）：
@@ -92,8 +93,8 @@ cp harness.example.json ~/.pi/agent/harness.json
 
 ### 单任务同步 / 并行批量汇聚最佳实践
 
-- **单任务派单**：传 `wait: true`（可按需指定 `waitTimeout`），一次工具调用即可等待回报、自动回收并在未走 `hc send` 时抓取尾部屏幕输出（`tailOutput`），省去父会话胶水轮次。
-- **并行多任务派单**：优先使用单次 `herdr_dispatch({ workers: [{ role, task, name? }, ...], wait: true })` 一步完成并行派发与汇聚等待（`workers` 模式默认 `wait: true`；未传 `name` 的非单例角色会自动编号为 `<terminal>-1`、`<terminal>-2`）。仅在需要“先到先处理”流式响应时，才传 `wait: false` 并配合独立的 `hc wait --children any --timeout 600` bash 轮次；严禁把 `hc wait` 与其它工具混在同一批调用。
+- **单任务派单**：传 `wait: true`（可按需指定 `waitTimeout`、`killOnTimeout`），子角色通过 `herdr_report` 提交结果并当场终止回合（`terminate: true`），完整报告直接内联在 `herdr_dispatch` 返回值中，省去父子双方额外胶水轮次。
+- **并行多任务派单**：优先使用单次 `herdr_dispatch({ workers: [{ role, task, name? }, ...], wait: true })` 一步完成并行派发，所有 worker 的完整报告一次性聚合在同一个工具结果中返回（避免多条 `<hc>` 消息跨轮滞留）。仅在需要“先到先处理”流式响应时，才传 `wait: false` 并配合独立的 `hc wait --children any --timeout 600` bash 轮次；严禁把 `hc wait` 与其它工具混在同一批调用。
 - **避免重复劳动与读屏轮询**：派单后主会话不重复做子代理正在执行的调查/审查，也不中途循环执行 `hc read`。
 
 ### 主要配置字段
@@ -105,10 +106,11 @@ cp harness.example.json ~/.pi/agent/harness.json
 | `layout.taskFileThreshold` | 超过该字符数自动落盘为 Markdown 任务单（默认 `2500`） |
 | `layout.taskFileLineThreshold` | 超过该行数自动落盘为 Markdown 任务单（默认 `40`） |
 | `layout.defaultWaitTimeout` | `wait: true` 时的默认等待超时秒数（默认 `600`） |
-| `layout.autoCloseOnDone` | 子终端完成任务后是否自动关闭窗格并清理（默认 `true`） |
+| `layout.autoCloseOnDone` | 子终端完成任务后是否默认自动关闭窗格并清理（默认 `true`） |
+| `layout.maxTaskFiles` | 任务单目录保留的最大历史文件数上限（默认 `60`） |
 | `layout.taskDir` | 自定义任务单目录（默认存放于 `~/.pi/agent/herdr-tasks/<workspace-hash>`） |
 | `tiers.<id>` | 模型档位：`provider`、`model`、`thinking`（`off\|minimal\|low\|medium\|high\|xhigh\|max`） |
-| `roles.<id>` | 子 Agent 角色：`tier`（可选或 `"inherit"` 表示继承主会话模型）、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`maxTurnsHint`、`waitTimeout`、`allowGitCommit`、`allowNestedDispatch` |
+| `roles.<id>` | 子 Agent 角色：`tier`（可选或 `"inherit"` 表示继承主会话模型）、`terminal`、`placement`（`split\|tab\|bg`）、`writable`、`singleton`、`tools`、`prompt`、`thinking`、`maxTurnsHint`、`waitTimeout`、`autoCloseOnDone`、`keepIdleSeconds`、`allowGitCommit`、`allowNestedDispatch` |
 
 ## 更新与卸载
 
@@ -130,9 +132,10 @@ herdr-orchestrator/
 ├── CHANGELOG.md
 ├── LICENSE
 └── src/
-    ├── index.ts          # 扩展入口：工具、命令与生命周期钩子
-    ├── config.ts         # BUILTIN_ROLES、四层配置加载、模型继承解析与持久化
+    ├── index.ts          # 扩展入口：工具、TUI 渲染、命令与生命周期钩子
+    ├── report.ts         # 子角色 herdr_report 终止工具与内联/异步报告桥接
+    ├── config.ts         # BUILTIN_ROLES、四层配置加载/缓存、模型继承与任务清理
     ├── roles-command.ts  # /roles 交互式角色与档位管理命令
-    ├── guards.ts         # 子角色权限护栏与主会话单写者防撞锁
+    ├── guards.ts         # 子角色权限护栏、零子终端短路与单写者防撞锁
     └── herdr-cli.ts      # hc / herdr-app CLI 封装与分屏布局控制
 ```
