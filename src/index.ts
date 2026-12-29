@@ -33,6 +33,7 @@ import {
 } from "./herdr-cli.ts";
 import {
   type WorkerReportStatus,
+  cleanupWorkerReportSlot,
   prepareWorkerReportSlot,
   readWorkerReport,
   registerSubagentReportTool,
@@ -302,6 +303,85 @@ function parseWaitResult(
   }
 
   return { waitResult, reason };
+}
+
+function parseHcErrorKind(stdout: string | undefined, stderr: string | undefined): string | null {
+  for (const raw of [stdout, stderr]) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { kind?: unknown } };
+      if (parsed && typeof parsed === "object" && typeof parsed.error?.kind === "string") {
+        return parsed.error.kind;
+      }
+    } catch {
+      // Ignore non-JSON output
+    }
+  }
+  return null;
+}
+
+interface FreshTerminalInspection {
+  detail: TerminalDetail | null;
+  exitCode: number | null;
+  errorKind: string | null;
+}
+
+async function inspectFreshTerminalState(
+  pi: ExtensionAPI,
+  target: string,
+  timeout = 2000,
+): Promise<FreshTerminalInspection> {
+  const res = await pi.exec("hc", ["get", target, "--json"], { timeout });
+  if (res.code === 0 && res.stdout?.trim()) {
+    try {
+      const raw = JSON.parse(res.stdout) as {
+        address?: string;
+        name?: string | null;
+        parent?: string | null;
+        state?: string;
+        status?: string | { app?: string; state?: string } | null;
+        turn?: number;
+        labels?: Record<string, string>;
+        exit_code?: unknown;
+      };
+      if (raw && typeof raw === "object" && typeof raw.address === "string" && raw.address) {
+        const agentStatus =
+          typeof raw.status === "string"
+            ? raw.status
+            : raw.status && typeof raw.status === "object" && typeof raw.status.state === "string"
+              ? raw.status.state
+              : null;
+        return {
+          detail: {
+            address: raw.address,
+            name: raw.name ?? null,
+            parent: raw.parent ?? null,
+            state: raw.state ?? "unknown",
+            agentStatus,
+            turn: typeof raw.turn === "number" ? raw.turn : 0,
+            labels: raw.labels ?? {},
+          },
+          exitCode: typeof raw.exit_code === "number" ? raw.exit_code : null,
+          errorKind: null,
+        };
+      }
+    } catch {
+      // Fall through to errorKind parsing
+    }
+  }
+  return {
+    detail: null,
+    exitCode: null,
+    errorKind: parseHcErrorKind(res.stdout, res.stderr),
+  };
+}
+
+function compactDiagText(text: string | null | undefined, maxLen = 360): string | null {
+  const compact = text?.replace(/\s+/g, " ").trim() ?? "";
+  if (!compact) return null;
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 3)}...`;
 }
 
 function evaluateReuseCompatibility(
@@ -1105,13 +1185,22 @@ export default function herdrOrchestrator(
       }
 
       const callProtectedAddresses = new Set<string>();
+      let callReleased = false;
       const registerInFlight = (address: string, initialTurn: number) => {
+        if (callReleased) return;
         callProtectedAddresses.add(address);
         inFlightAddresses.add(address);
         minTurnByAddress.set(address, initialTurn);
         idleSinceByAddress.delete(address);
       };
+      const unregisterInFlight = (address: string) => {
+        callProtectedAddresses.delete(address);
+        inFlightAddresses.delete(address);
+        minTurnByAddress.delete(address);
+        idleSinceByAddress.delete(address);
+      };
       const releaseCallProtected = () => {
+        callReleased = true;
         for (const addr of callProtectedAddresses) {
           inFlightAddresses.delete(addr);
         }
@@ -1290,107 +1379,245 @@ export default function herdrOrchestrator(
           ...piArgs,
         ];
 
-        onUpdate?.({
-          content: [
-            {
-              type: "text",
-              text: `Starting ${item.termName} (${item.resolved.model}:${item.resolved.thinking})...`,
-            },
-          ],
-          details: { phase: "launch", role: item.role, terminal: item.termName },
-        });
+        const maxFreshAttempts = 2;
+        let cachedPayload: { messageToSend: string; taskFile: string | null } | null = null;
+        const earlyFinishDiags: string[] = [];
 
-        const runRes = await pi.exec("hc", runArgs, {
-          cwd: ctx.cwd,
-          timeout: 15000,
-          signal,
-        });
-        if (runRes.code !== 0) {
-          throw new Error(
-            `启动子终端 "${item.termName}" 失败 (code ${runRes.code}): ${runRes.stderr || runRes.stdout}`,
-          );
-        }
+        const cleanupEarlyFinishedAttempt = async (
+          childAddress: string,
+          inspected: FreshTerminalInspection,
+          waitSummary: string,
+          sendSummary?: string,
+          forceClosedState = false,
+        ): Promise<string> => {
+          const tail = await readTerminalOutput(pi, childAddress, 30);
+          const diagParts = [
+            `addr=${childAddress}`,
+            `state=${inspected.detail?.state ?? inspected.errorKind ?? "unknown"}`,
+          ];
+          if (inspected.exitCode !== null) {
+            diagParts.push(`exit_code=${inspected.exitCode}`);
+          }
+          if (waitSummary) {
+            diagParts.push(`wait=${waitSummary}`);
+          }
+          if (sendSummary) {
+            diagParts.push(`send=${sendSummary}`);
+          }
+          const compactTail = compactDiagText(tail);
+          if (compactTail) {
+            diagParts.push(`tail=${compactTail}`);
+          }
 
-        let childAddress = item.termName;
-        try {
-          const parsed = JSON.parse(runRes.stdout) as { address?: string; terminal?: string };
-          childAddress = parsed.address ?? parsed.terminal ?? item.termName;
-        } catch {
-          const created = await getTerminal(pi, item.termName, 2000);
-          if (created) childAddress = created.address;
-        }
-        registerInFlight(childAddress, 0);
+          cleanupWorkerReportSlot(reportsDir, childAddress);
+          unregisterInFlight(childAddress);
 
-        const layout = await attachSplitLayout(
-          pi,
-          config,
-          parentAddress,
-          childAddress,
-          item.roleSpec.placement,
-          focusChild,
-          {
-            excludeAddresses: inFlightAddresses,
-            minTurnByAddress,
-            idleSinceByAddress,
-          },
-        );
+          const focusStatus = await getWindowFocusStatus(pi);
+          const tabCtx = await getTabPaneContext(pi, parentAddress);
+          const paneId = tabCtx?.allPaneByTerminal.get(childAddress);
+          const baseDetail: TerminalDetail = inspected.detail ?? {
+            address: childAddress,
+            name: item.termName,
+            parent: parentAddress,
+            state: "exited",
+            agentStatus: null,
+            turn: 0,
+            labels: { "orchestrator.parent": parentAddress },
+          };
+          const detailForClose: TerminalDetail =
+            forceClosedState && baseDetail.state === "live"
+              ? { ...baseDetail, state: "exited" }
+              : baseDetail;
+          await closeWorkerTerminal(pi, detailForClose, paneId);
+          if (tabCtx && focusStatus?.focusedPane && paneId && focusStatus.focusedPane === paneId) {
+            await pi.exec("herdr-app", ["do", "pane.focus", "--pane", tabCtx.parentPane], {
+              timeout: 2000,
+            });
+          }
 
-        onUpdate?.({
-          content: [{ type: "text", text: `Waiting for ${item.termName} (${childAddress}) readiness...` }],
-          details: { phase: "wait-ready", address: childAddress, layout },
-        });
-
-        await pi.exec("hc", ["wait", childAddress, "--timeout", "30"], {
-          cwd: ctx.cwd,
-          timeout: 35000,
-          signal,
-        });
-
-        const dispatchedAt = Date.now();
-        prepareWorkerReportSlot(reportsDir, childAddress, {
-          mode: shouldWait ? "inline" : "send",
-          parentAddress,
-          dispatchedAt,
-        });
-
-        const { messageToSend, taskFile } = buildDispatchPayload(
-          ctx.cwd,
-          config,
-          item.termName,
-          item.role,
-          parentAddress,
-          item.task,
-          item.roleSpec.maxTurnsHint,
-        );
-
-        const sendRes = await pi.exec("hc", ["send", childAddress, "--", messageToSend], {
-          cwd: ctx.cwd,
-          timeout: 15000,
-          signal,
-        });
-        if (sendRes.code !== 0) {
-          throw new Error(
-            `子终端 "${item.termName}" (${childAddress}) 已启动但发送首条任务失败: ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${item.termName}\` 检查是否有信任弹窗或报错。`,
-          );
-        }
-
-        return {
-          role: item.role,
-          termName: item.termName,
-          title: item.title,
-          childAddress,
-          reused: false,
-          recreatedReason: item.recreatedReason,
-          tierId: item.resolved.tierId,
-          model: item.expectedModel,
-          layout,
-          taskFile,
-          initialTurn: 0,
-          dispatchedAt,
-          waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
-          nameIgnoredWarning: item.nameIgnoredWarning,
-          tierFallbackWarning: item.tierFallbackWarning,
+          return diagParts.join(", ");
         };
+
+        for (let attempt = 0; attempt < maxFreshAttempts; attempt++) {
+          if (callReleased) {
+            throw new Error(`派发调用已提前中止，取消子终端 "${item.termName}" 启动重试。`);
+          }
+          onUpdate?.({
+            content: [
+              {
+                type: "text",
+                text:
+                  attempt === 0
+                    ? `Starting ${item.termName} (${item.resolved.model}:${item.resolved.thinking})...`
+                    : `Retrying ${item.termName} (attempt ${attempt + 1}/${maxFreshAttempts}) after early exit...`,
+              },
+            ],
+            details: {
+              phase: "launch",
+              role: item.role,
+              terminal: item.termName,
+              ...(attempt > 0 ? { attempt: attempt + 1 } : {}),
+            },
+          });
+
+          const runRes = await pi.exec("hc", runArgs, {
+            cwd: ctx.cwd,
+            timeout: 15000,
+            signal,
+          });
+          if (runRes.code !== 0) {
+            throw new Error(
+              `启动子终端 "${item.termName}" 失败 (code ${runRes.code}): ${runRes.stderr || runRes.stdout}`,
+            );
+          }
+
+          let childAddress = item.termName;
+          try {
+            const parsed = JSON.parse(runRes.stdout) as { address?: string; terminal?: string };
+            childAddress = parsed.address ?? parsed.terminal ?? item.termName;
+          } catch {
+            const created = await getTerminal(pi, item.termName, 2000);
+            if (created) childAddress = created.address;
+          }
+          registerInFlight(childAddress, 0);
+
+          const layout = await attachSplitLayout(
+            pi,
+            config,
+            parentAddress,
+            childAddress,
+            item.roleSpec.placement,
+            focusChild,
+            {
+              excludeAddresses: inFlightAddresses,
+              minTurnByAddress,
+              idleSinceByAddress,
+            },
+          );
+
+          onUpdate?.({
+            content: [{ type: "text", text: `Waiting for ${item.termName} (${childAddress}) readiness...` }],
+            details: { phase: "wait-ready", address: childAddress, layout },
+          });
+
+          const waitRes = await pi.exec("hc", ["wait", childAddress, "--timeout", "30"], {
+            cwd: ctx.cwd,
+            timeout: 35000,
+            signal,
+          });
+          const waitParsed = parseWaitResult(
+            waitRes.stdout ?? "",
+            waitRes.code,
+            waitRes.stderr ?? "",
+            Boolean(signal?.aborted),
+          );
+          const waitSummary = `${waitParsed.reason}(code=${waitRes.code})`;
+
+          const postWait = await inspectFreshTerminalState(pi, childAddress, 2000);
+          const earlyAfterWait =
+            (postWait.detail !== null && postWait.detail.state !== "live") ||
+            (postWait.errorKind === "not_found" && waitParsed.reason !== "timeout");
+          if (earlyAfterWait) {
+            const diag = await cleanupEarlyFinishedAttempt(childAddress, postWait, waitSummary);
+            earlyFinishDiags.push(`attempt ${attempt + 1}: ${diag}`);
+            if (attempt + 1 < maxFreshAttempts) {
+              continue;
+            }
+            throw new Error(
+              `子终端 "${item.termName}" 连续 ${maxFreshAttempts} 次在首包投递前早退，已清理槽位与僵尸窗格。诊断: ${earlyFinishDiags.join(" | ")}`,
+            );
+          }
+
+          if (!cachedPayload) {
+            cachedPayload = buildDispatchPayload(
+              ctx.cwd,
+              config,
+              item.termName,
+              item.role,
+              parentAddress,
+              item.task,
+              item.roleSpec.maxTurnsHint,
+            );
+          }
+          const { messageToSend, taskFile } = cachedPayload;
+
+          const dispatchedAt = Date.now();
+          prepareWorkerReportSlot(reportsDir, childAddress, {
+            mode: shouldWait ? "inline" : "send",
+            parentAddress,
+            dispatchedAt,
+          });
+
+          let sendRes: { code: number; stdout: string; stderr: string };
+          try {
+            sendRes = await pi.exec("hc", ["send", childAddress, "--", messageToSend], {
+              cwd: ctx.cwd,
+              timeout: 15000,
+              signal,
+            });
+          } catch (err) {
+            cleanupWorkerReportSlot(reportsDir, childAddress);
+            throw err;
+          }
+
+          if (sendRes.code !== 0) {
+            const sendErrorKind = parseHcErrorKind(sendRes.stdout, sendRes.stderr);
+            const postSend = await inspectFreshTerminalState(pi, childAddress, 2000);
+            const earlyOnSend =
+              sendErrorKind === "finished" ||
+              postSend.errorKind === "not_found" ||
+              (postSend.detail !== null && postSend.detail.state !== "live");
+            if (earlyOnSend) {
+              const sendRaw = compactDiagText(sendRes.stderr || sendRes.stdout, 200);
+              const sendSummary = `code=${sendRes.code}${sendErrorKind ? `,kind=${sendErrorKind}` : ""}${sendRaw ? `,msg=${sendRaw}` : ""}`;
+              const diag = await cleanupEarlyFinishedAttempt(
+                childAddress,
+                postSend,
+                waitSummary,
+                sendSummary,
+                sendErrorKind === "finished",
+              );
+              earlyFinishDiags.push(`attempt ${attempt + 1}: ${diag}`);
+              if (attempt + 1 < maxFreshAttempts) {
+                continue;
+              }
+              throw new Error(
+                `子终端 "${item.termName}" 连续 ${maxFreshAttempts} 次在首包投递前早退，已清理槽位与僵尸窗格。诊断: ${earlyFinishDiags.join(" | ")}`,
+              );
+            }
+
+            // Terminal is still live and send failed for a non-finished reason (e.g. trust prompt / busy):
+            // clean up the undelivered report slot, keep the live terminal open for inspection, and do NOT retry.
+            cleanupWorkerReportSlot(reportsDir, childAddress);
+            const liveTail = compactDiagText(await readTerminalOutput(pi, childAddress, 30));
+            const tailSuffix = liveTail ? ` 终端尾部: ${liveTail}` : "";
+            throw new Error(
+              `子终端 "${item.termName}" (${childAddress}) 已启动但发送首条任务失败: ${sendRes.stderr || sendRes.stdout}。请先用 \`hc read ${item.termName}\` 检查是否有信任弹窗或报错。${tailSuffix}`,
+            );
+          }
+
+          return {
+            role: item.role,
+            termName: item.termName,
+            title: item.title,
+            childAddress,
+            reused: false,
+            recreatedReason: item.recreatedReason,
+            tierId: item.resolved.tierId,
+            model: item.expectedModel,
+            layout,
+            taskFile,
+            initialTurn: 0,
+            dispatchedAt,
+            waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
+            nameIgnoredWarning: item.nameIgnoredWarning,
+            tierFallbackWarning: item.tierFallbackWarning,
+          };
+        }
+
+        throw new Error(
+          `子终端 "${item.termName}" 启动失败。诊断: ${earlyFinishDiags.join(" | ")}`,
+        );
       };
 
       const formatWorkerDetails = (

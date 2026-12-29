@@ -53,6 +53,22 @@ export function prepareWorkerReportSlot(
   writeJsonAtomic(metaPath, meta);
 }
 
+export function cleanupWorkerReportSlot(reportsDir: string, terminalAddress: string): void {
+  const stem = safeReportStem(terminalAddress);
+  const reportPath = path.join(reportsDir, `${stem}.json`);
+  const metaPath = path.join(reportsDir, `${stem}.meta.json`);
+  try {
+    fs.rmSync(metaPath, { force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+  try {
+    fs.rmSync(reportPath, { force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 export function writeWorkerReport(reportsDir: string, payload: WorkerReportPayload): string {
   const stem = safeReportStem(payload.address);
   const reportPath = path.join(reportsDir, `${stem}.json`);

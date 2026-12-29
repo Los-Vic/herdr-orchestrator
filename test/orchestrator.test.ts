@@ -92,6 +92,7 @@ const {
 } = await import("../src/herdr-cli.ts");
 const { default: herdrOrchestrator, buildDispatchPayload, sanitizeTaskTitle } = await import("../src/index.ts");
 const {
+  cleanupWorkerReportSlot,
   prepareWorkerReportSlot,
   resolveCliToolsArg,
   writeWorkerReport,
@@ -3761,6 +3762,564 @@ describe("task title labels and sequential non-singleton naming", () => {
       if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
       else process.env.HC_TERMINAL_ID = prevHcId;
       invalidateHarnessConfigCache();
+    }
+  });
+});
+
+describe("fresh launch early-exit self-heal and report slot cleanup", () => {
+  function setupFreshLaunchHarness(opts: {
+    exec: (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+  }) {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-agent-");
+    const cwd = makeTempDir("herdr-cwd-");
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        layout: {
+          maxStackPanes: 3,
+          taskFileThreshold: 120,
+          taskFileLineThreshold: 40,
+          defaultWaitTimeout: 60,
+          autoCloseOnDone: true,
+        },
+        tiers: {
+          fast: { provider: "openai", model: "gpt-5", thinking: "high" },
+        },
+        roles: {
+          scout: {
+            tier: "fast",
+            terminal: "scout",
+            placement: "split",
+            writable: false,
+            singleton: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+    invalidateHarnessConfigCache();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "p1";
+
+    let dispatchTool: any = null;
+    const fakePi: any = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      registerTool: (t: any) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      on: () => {},
+      getThinkingLevel: () => "high",
+      exec: opts.exec,
+    };
+    herdrOrchestrator(fakePi);
+    const reportsDir = getReportsStorageDir(cwd, loadHarnessConfig(cwd));
+    const ctx: any = {
+      cwd,
+      model: { provider: "openai", id: "gpt-5" },
+      thinkingLevel: "high",
+      hasUI: false,
+      ui: { setStatus: () => {}, notify: () => {} },
+    };
+    const cleanup = () => {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    };
+    return { dispatchTool, reportsDir, ctx, cleanup };
+  }
+
+  it("cleanupWorkerReportSlot removes both .meta.json and .json safely", () => {
+    const reportsDir = makeTempDir("herdr-reports-");
+    prepareWorkerReportSlot(reportsDir, "t48", {
+      mode: "inline",
+      parentAddress: "t2x",
+      dispatchedAt: Date.now(),
+    });
+    writeWorkerReport(reportsDir, {
+      address: "t48",
+      role: "scout",
+      status: "done",
+      summary: "ok",
+      createdAt: Date.now(),
+    });
+    assert.ok(fs.existsSync(path.join(reportsDir, "t48.meta.json")));
+    assert.ok(fs.existsSync(path.join(reportsDir, "t48.json")));
+
+    cleanupWorkerReportSlot(reportsDir, "t48");
+    assert.ok(!fs.existsSync(path.join(reportsDir, "t48.meta.json")));
+    assert.ok(!fs.existsSync(path.join(reportsDir, "t48.json")));
+
+    // Safe to call when files do not exist
+    assert.doesNotThrow(() => cleanupWorkerReportSlot(reportsDir, "t48"));
+  });
+
+  it("retries once when attempt 1 exits before send (post-wait exited), cleans zombie pane and restores focus", async () => {
+    const calls: string[] = [];
+    const runAddrs = ["t-dead-1", "t-live-2"];
+    let runIdx = 0;
+    const h = setupFreshLaunchHarness({
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const addr = runAddrs[runIdx++] ?? "t-extra";
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          if (target === "t-dead-1") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "t-dead-1",
+                name: "scout",
+                parent: "p1",
+                state: "exited",
+                exit_code: 1,
+                turn: 0,
+                labels: { role: "scout", "orchestrator.parent": "p1" },
+              }),
+              stderr: "",
+            };
+          }
+          if (target === "t-live-2") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "t-live-2",
+                name: "scout",
+                parent: "p1",
+                state: "live",
+                status: "idle",
+                turn: 0,
+                labels: { role: "scout", "orchestrator.parent": "p1" },
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 3, stdout: JSON.stringify({ error: { kind: "not_found" } }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "read" && args[1] === "t-dead-1") {
+          return { code: 0, stdout: "fatal boot crash", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "status") {
+          return { code: 0, stdout: JSON.stringify({ space: "sp1", tab: "tb1", focused_pane: "pane-dead-1" }), stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [
+                        { terminal: "p1", pane: "pane-p1" },
+                        { terminal: "t-dead-1", pane: "pane-dead-1" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      const res = await h.dispatchTool.execute(
+        "call-retry-wait",
+        { role: "scout", task: "quick check", wait: false },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(res.details.address, "t-live-2");
+      assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 2);
+      assert.ok(!calls.some((c) => c.startsWith("hc send t-dead-1")));
+      assert.ok(calls.some((c) => c === "herdr-app do pane.close --pane pane-dead-1"));
+      assert.ok(calls.some((c) => c === "hc rm t-dead-1"));
+      assert.ok(calls.some((c) => c === "herdr-app do pane.focus --pane pane-p1"));
+      assert.ok(!fs.existsSync(path.join(h.reportsDir, "t-dead-1.meta.json")));
+      assert.ok(fs.existsSync(path.join(h.reportsDir, "t-live-2.meta.json")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("retries once on hc send kind=finished, cleans attempt 1 slot & pane, and reuses the same taskFile", async () => {
+    const calls: string[] = [];
+    const sentMessages: string[] = [];
+    const runAddrs = ["t-fin-1", "t-ok-2"];
+    let runIdx = 0;
+    let finSendAttempted = false;
+
+    const h = setupFreshLaunchHarness({
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const addr = runAddrs[runIdx++] ?? "t-extra";
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          if (target === "t-fin-1") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "t-fin-1",
+                name: "scout",
+                parent: "p1",
+                state: finSendAttempted ? "exited" : "live",
+                status: finSendAttempted ? null : "idle",
+                exit_code: finSendAttempted ? 137 : null,
+                turn: 0,
+                labels: { role: "scout", "orchestrator.parent": "p1" },
+              }),
+              stderr: "",
+            };
+          }
+          if (target === "t-ok-2") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: "t-ok-2",
+                name: "scout",
+                parent: "p1",
+                state: "live",
+                status: "idle",
+                turn: 0,
+                labels: { role: "scout", "orchestrator.parent": "p1" },
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 3, stdout: JSON.stringify({ error: { kind: "not_found" } }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          const target = args[1];
+          const msg = args[3] ?? "";
+          sentMessages.push(msg);
+          if (target === "t-fin-1") {
+            finSendAttempted = true;
+            return {
+              code: 3,
+              stdout: JSON.stringify({ error: { kind: "finished", message: "terminal finished" } }),
+              stderr: "",
+            };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [
+                        { terminal: "p1", pane: "pane-p1" },
+                        { terminal: "t-fin-1", pane: "pane-fin-1" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      const longTask = "A".repeat(200);
+      const res = await h.dispatchTool.execute(
+        "call-retry-send",
+        { role: "scout", task: longTask, wait: false },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(res.details.address, "t-ok-2");
+      assert.ok(res.details.taskFile);
+      assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 2);
+      assert.equal(sentMessages.length, 2);
+      assert.equal(sentMessages[0], sentMessages[1]);
+      assert.ok(calls.some((c) => c === "herdr-app do pane.close --pane pane-fin-1"));
+      assert.ok(calls.some((c) => c === "hc rm t-fin-1"));
+      assert.ok(!fs.existsSync(path.join(h.reportsDir, "t-fin-1.meta.json")));
+      assert.ok(fs.existsSync(path.join(h.reportsDir, "t-ok-2.meta.json")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("throws diagnostics covering both attempts and cleans both slots/panes on two consecutive early exits", async () => {
+    const calls: string[] = [];
+    const runAddrs = ["t-dead-a", "t-dead-b"];
+    let runIdx = 0;
+
+    const h = setupFreshLaunchHarness({
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const addr = runAddrs[runIdx++] ?? "t-extra";
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          if (target === "t-dead-a" || target === "t-dead-b") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                address: target,
+                name: "scout",
+                parent: "p1",
+                state: "exited",
+                exit_code: target === "t-dead-a" ? 2 : 3,
+                turn: 0,
+                labels: { role: "scout", "orchestrator.parent": "p1" },
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 3, stdout: JSON.stringify({ error: { kind: "not_found" } }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "read") {
+          return { code: 0, stdout: `crash-${args[1]}`, stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [
+                        { terminal: "p1", pane: "pane-p1" },
+                        { terminal: "t-dead-a", pane: "pane-a" },
+                        { terminal: "t-dead-b", pane: "pane-b" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          h.dispatchTool.execute(
+            "call-double-fail",
+            { role: "scout", task: "do task", wait: false },
+            undefined,
+            undefined,
+            h.ctx,
+          ),
+        (err: Error) => {
+          assert.match(err.message, /t-dead-a/);
+          assert.match(err.message, /t-dead-b/);
+          assert.match(err.message, /exit_code=2/);
+          assert.match(err.message, /exit_code=3/);
+          assert.match(err.message, /crash-t-dead-a/);
+          assert.match(err.message, /crash-t-dead-b/);
+          return true;
+        },
+      );
+      assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 2);
+      assert.ok(calls.some((c) => c === "herdr-app do pane.close --pane pane-a"));
+      assert.ok(calls.some((c) => c === "herdr-app do pane.close --pane pane-b"));
+      assert.ok(calls.some((c) => c === "hc rm t-dead-a"));
+      assert.ok(calls.some((c) => c === "hc rm t-dead-b"));
+      assert.ok(!fs.existsSync(path.join(h.reportsDir, "t-dead-a.meta.json")));
+      assert.ok(!fs.existsSync(path.join(h.reportsDir, "t-dead-b.meta.json")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("does NOT retry or close a live terminal on non-finished hc send error, but cleans up .meta.json", async () => {
+    const calls: string[] = [];
+    const h = setupFreshLaunchHarness({
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          return { code: 0, stdout: JSON.stringify({ address: "t-live-busy" }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "t-live-busy") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "t-live-busy",
+              name: "scout",
+              parent: "p1",
+              state: "live",
+              status: "idle",
+              turn: 0,
+              labels: { role: "scout", "orchestrator.parent": "p1" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ error: { kind: "busy", message: "trust prompt open" } }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "read" && args[1] === "t-live-busy") {
+          return { code: 0, stdout: "Do you trust this folder?", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [{ id: "sp1", tabs: [{ id: "tb1", terminals: [{ terminal: "p1", pane: "pane-p1" }] }] }],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          h.dispatchTool.execute(
+            "call-live-send-fail",
+            { role: "scout", task: "inspect", wait: false },
+            undefined,
+            undefined,
+            h.ctx,
+          ),
+        (err: Error) => {
+          assert.match(err.message, /hc read scout/);
+          assert.match(err.message, /Do you trust this folder\?/);
+          return true;
+        },
+      );
+      assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 1);
+      assert.ok(!calls.some((c) => c.startsWith("hc kill ")));
+      assert.ok(!calls.some((c) => c.startsWith("hc rm ")));
+      assert.ok(!calls.some((c) => c.includes("pane.close")));
+      assert.ok(!fs.existsSync(path.join(h.reportsDir, "t-live-busy.meta.json")));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("does NOT trigger auto-rebuild retry when reuse=true terminal fails hc send", async () => {
+    const calls: string[] = [];
+    const h = setupFreshLaunchHarness({
+      exec: async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "hc" && args[0] === "ls") {
+          return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "scout") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "t-reuse-1",
+              name: "scout",
+              parent: "p1",
+              state: "live",
+              status: "done",
+              turn: 1,
+              labels: {
+                role: "scout",
+                model: "openai/gpt-5:high",
+                "orchestrator.parent": "p1",
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          return {
+            code: 3,
+            stdout: JSON.stringify({ error: { kind: "finished", message: "terminal finished" } }),
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [
+                        { terminal: "p1", pane: "pane-p1" },
+                        { terminal: "t-reuse-1", pane: "pane-reuse" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          h.dispatchTool.execute(
+            "call-reuse-fail",
+            { role: "scout", task: "follow-up", reuse: true, wait: false },
+            undefined,
+            undefined,
+            h.ctx,
+          ),
+        /复用终端 "scout" 发送任务失败/,
+      );
+      assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 0);
+    } finally {
+      h.cleanup();
     }
   });
 });
