@@ -90,7 +90,7 @@ const {
   readTerminalOutput,
   reapFinishedWorkers,
 } = await import("../src/herdr-cli.ts");
-const { default: herdrOrchestrator, buildDispatchPayload } = await import("../src/index.ts");
+const { default: herdrOrchestrator, buildDispatchPayload, sanitizeTaskTitle } = await import("../src/index.ts");
 const {
   prepareWorkerReportSlot,
   resolveCliToolsArg,
@@ -3595,6 +3595,166 @@ describe("wait diagnostics, model drift recreation, keepIdleSeconds, and task GC
       assert.equal(removed, 4);
       assert.ok(fs.existsSync(freshFile));
       assert.equal(fs.readdirSync(taskDir).filter((n) => n.endsWith(".md")).length, 5);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+});
+
+describe("task title labels and sequential non-singleton naming", () => {
+  it("sanitizes task titles cleanly and enforces length bounds", () => {
+    assert.equal(sanitizeTaskTitle(undefined), undefined);
+    assert.equal(sanitizeTaskTitle("   \n\t  "), undefined);
+    assert.equal(sanitizeTaskTitle("\x1b[31mCL71252\x1b[0m\n审计\t任务"), "CL71252 审计 任务");
+    assert.equal(sanitizeTaskTitle("a".repeat(60))?.length, 40);
+  });
+
+  it("propagates title via hc run --label and hc label on reuse, and auto-numbers sequential unnamed scouts", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-agent-");
+    const cwd = makeTempDir("herdr-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "p1";
+
+    try {
+      let dispatchTool: any = null;
+      const handlers = new Map<string, Array<(...args: any[]) => any>>();
+      const runCalls: string[][] = [];
+      const labelCalls: string[][] = [];
+      let liveIdleScout = false;
+      let addrSeq = 10;
+
+      const fakePi: any = {
+        registerFlag: () => {},
+        registerCommand: () => {},
+        registerTool: (t: any) => {
+          if (t?.name === "herdr_dispatch") dispatchTool = t;
+        },
+        on: (evt: string, fn: any) => {
+          const list = handlers.get(evt) ?? [];
+          list.push(fn);
+          handlers.set(evt, list);
+        },
+        getThinkingLevel: () => "high",
+        exec: async (cmd: string, args: string[]) => {
+          if (cmd === "hc" && args[0] === "ls") {
+            return { code: 0, stdout: JSON.stringify({ terminals: [] }), stderr: "" };
+          }
+          if (cmd === "hc" && args[0] === "get") {
+            const target = args[1];
+            if (target === "scout" && liveIdleScout) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  address: "t-reuse",
+                  name: "scout",
+                  state: "live",
+                  status: "done",
+                  turn: 1,
+                  labels: {
+                    role: "scout",
+                    model: "openai/gpt-5:high",
+                    "orchestrator.parent": "p1",
+                  },
+                }),
+                stderr: "",
+              };
+            }
+            return { code: 1, stdout: "", stderr: "not found" };
+          }
+          if (cmd === "hc" && args[0] === "run") {
+            runCalls.push(args);
+            addrSeq += 1;
+            return { code: 0, stdout: JSON.stringify({ address: `t${addrSeq}` }), stderr: "" };
+          }
+          if (cmd === "hc" && args[0] === "label") {
+            labelCalls.push(args);
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          if (cmd === "hc" && (args[0] === "wait" || args[0] === "send")) {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          if (cmd === "herdr-app" && args[0] === "ls") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                spaces: [{ id: "sp1", tabs: [{ id: "tb1", terminals: [{ terminal: "p1", pane: "pane-p1" }] }] }],
+              }),
+              stderr: "",
+            };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      };
+
+      herdrOrchestrator(fakePi);
+      assert.ok(dispatchTool);
+
+      const ctx: any = {
+        cwd,
+        model: { provider: "openai", id: "gpt-5" },
+        thinkingLevel: "high",
+        hasUI: false,
+        ui: { setStatus: () => {}, notify: () => {} },
+      };
+
+      // 1st unnamed scout -> "scout" with --label title=CL71252审计
+      const r1 = await dispatchTool.execute(
+        "call-1",
+        { role: "scout", task: "audit CL 71252", title: "CL71252审计", wait: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r1.details.terminal, "scout");
+      assert.equal(r1.details.title, "CL71252审计");
+      assert.ok(runCalls[0].includes("title=CL71252审计"));
+
+      // 2nd unnamed scout when prior scout closed -> auto-numbered "scout-2"
+      const r2 = await dispatchTool.execute(
+        "call-2",
+        { role: "scout", task: "verify T5 order", title: "T5顺序验证", wait: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r2.details.terminal, "scout-2");
+      assert.equal(r2.details.title, "T5顺序验证");
+      assert.equal(runCalls[1][runCalls[1].indexOf("--name") + 1], "scout-2");
+      assert.ok(runCalls[1].includes("title=T5顺序验证"));
+
+      // 3rd unnamed scout when idle "scout" IS alive -> reuses "scout" and updates title label
+      liveIdleScout = true;
+      const r3 = await dispatchTool.execute(
+        "call-3",
+        { role: "scout", task: "follow-up check", title: "二次复核", reuse: true, wait: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r3.details.reused, true);
+      assert.equal(r3.details.terminal, "scout");
+      assert.equal(r3.details.title, "二次复核");
+      assert.ok(labelCalls.some((c) => c.includes("t-reuse") && c.includes("title=二次复核")));
+
+      // After session_start reset, counter starts fresh at "scout"
+      liveIdleScout = false;
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({}, ctx);
+      }
+      const r4 = await dispatchTool.execute(
+        "call-4",
+        { role: "scout", task: "fresh session scout", wait: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r4.details.terminal, "scout");
     } finally {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

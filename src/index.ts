@@ -227,6 +227,17 @@ async function switchModeCommand(
   );
 }
 
+export function sanitizeTaskTitle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 40 ? cleaned.slice(0, 40).trimEnd() : cleaned;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -354,6 +365,7 @@ export default function herdrOrchestrator(
   const inFlightAddresses = new Set<string>();
   const minTurnByAddress = new Map<string, number>();
   const idleSinceByAddress = new Map<string, number>();
+  const nonSingletonSeqByBase = new Map<string, number>();
   let reapQueue: Promise<void> = Promise.resolve();
 
   registerOrchestratorGuards(pi, currentRole, {
@@ -382,6 +394,7 @@ export default function herdrOrchestrator(
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
+    nonSingletonSeqByBase.clear();
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -391,6 +404,7 @@ export default function herdrOrchestrator(
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
+    nonSingletonSeqByBase.clear();
 
     if (currentRole) {
       await refreshFooterStatus(pi, ctx, currentRole, undefined, footerTracker);
@@ -662,6 +676,7 @@ export default function herdrOrchestrator(
       "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and receive all reports inline in one result; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
       "Never mix `hc wait` with other tool calls in the same batch.",
       "After dispatching, do not duplicate the investigation or review the sub-agent is performing, and do not poll with `hc read` mid-flight.",
+      "Pass a concise `title` (1-40 chars, e.g. 'cl71252-audit' or '排序修复') or a semantic `name` for non-singleton roles so Herdr labels and harness traces stay immediately identifiable.",
     ],
     parameters: Type.Object({
       role: Type.Optional(
@@ -678,6 +693,12 @@ export default function herdrOrchestrator(
       name: Type.Optional(
         Type.String({
           description: "Optional custom terminal name (1-32 chars of a-z0-9-_); ignored with warning when role is singleton",
+        }),
+      ),
+      title: Type.Optional(
+        Type.String({
+          description:
+            "Optional concise task label (1-40 chars, e.g. 'cl71252-audit' or '排序修复') stored as Herdr terminal label `title` and shown in harness traces; works for both singleton and non-singleton roles",
         }),
       ),
       reuse: Type.Optional(
@@ -723,6 +744,12 @@ export default function herdrOrchestrator(
                 description: "Optional custom terminal name (auto-numbered when omitted in multi-worker batches for non-singleton roles)",
               }),
             ),
+            title: Type.Optional(
+              Type.String({
+                description:
+                  "Optional concise task label (1-40 chars) stored as Herdr terminal label `title` and shown in harness traces",
+              }),
+            ),
             reuse: Type.Optional(
               Type.Boolean({
                 description: "Reuse an existing idle terminal of the same name and matching model if available (default: true)",
@@ -742,17 +769,18 @@ export default function herdrOrchestrator(
         role?: string;
         task?: string;
         name?: string;
+        title?: string;
         wait?: boolean;
-        workers?: Array<{ role?: string; task?: string; name?: string }>;
+        workers?: Array<{ role?: string; task?: string; name?: string; title?: string }>;
       };
       if (Array.isArray(raw.workers) && raw.workers.length > 0) {
-        const rolesSummary = raw.workers.map((w) => w.name || w.role || "worker").join(", ");
+        const rolesSummary = raw.workers.map((w) => w.title || w.name || w.role || "worker").join(", ");
         const header = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", `batch(${raw.workers.length})`)} ${theme.fg("muted", `[${rolesSummary}]`)}`;
         const items = raw.workers
           .slice(0, 4)
           .map(
             (w, idx) =>
-              `  ${theme.fg("dim", `${idx + 1}.`)} ${theme.fg("text", w.name || w.role || "worker")}: ${theme.fg("muted", previewTaskFirstLine(w.task, 64))}`,
+              `  ${theme.fg("dim", `${idx + 1}.`)} ${theme.fg("text", w.title || w.name || w.role || "worker")}: ${theme.fg("muted", previewTaskFirstLine(w.task, 64))}`,
           );
         if (raw.workers.length > 4) {
           items.push(theme.fg("dim", `  … +${raw.workers.length - 4} more`));
@@ -762,8 +790,10 @@ export default function herdrOrchestrator(
 
       const roleLabel = raw.name ? `${raw.role ?? "worker"}(${raw.name})` : (raw.role ?? "worker");
       const modeTag = raw.wait ? "sync" : "async";
+      const titleTag = sanitizeTaskTitle(raw.title);
       const preview = previewTaskFirstLine(raw.task, 72);
-      const line = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", roleLabel)} ${theme.fg("dim", `[${modeTag}]`)}${preview ? ` ${theme.fg("muted", preview)}` : ""}`;
+      const tail = titleTag ? `${titleTag}${preview ? ` · ${preview}` : ""}` : preview;
+      const line = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", roleLabel)} ${theme.fg("dim", `[${modeTag}]`)}${tail ? ` ${theme.fg("muted", tail)}` : ""}`;
       return new Text(line, 0, 0);
     },
 
@@ -855,6 +885,7 @@ export default function herdrOrchestrator(
         role: string;
         task: string;
         name?: string;
+        title?: string;
         reuse?: boolean;
       };
 
@@ -873,6 +904,7 @@ export default function herdrOrchestrator(
             role: params.role,
             task: params.task,
             name: params.name,
+            title: params.title,
             reuse: params.reuse,
           },
         ];
@@ -892,6 +924,7 @@ export default function herdrOrchestrator(
       type PreparedItem = {
         role: string;
         task: string;
+        title?: string;
         reuse: boolean;
         roleSpec: HarnessConfig["roles"][string];
         resolved: ResolvedRoleModel;
@@ -903,10 +936,13 @@ export default function herdrOrchestrator(
         existing: TerminalDetail | null;
         canReuseExisting: boolean;
         recreatedReason?: string;
+        autoSeqBase?: string;
+        autoSeqNum?: number;
       };
 
       const seenTermNames = new Set<string>();
       const seenSingletons = new Set<string>();
+      const pendingSeqByBase = new Map<string, number>(nonSingletonSeqByBase);
       const prepared: PreparedItem[] = [];
 
       for (let idx = 0; idx < rawItems.length; idx++) {
@@ -932,8 +968,13 @@ export default function herdrOrchestrator(
           : undefined;
 
         const requestedName = item.name?.trim().toLowerCase();
+        const taskTitle = sanitizeTaskTitle(item.title);
+        const itemReuse = item.reuse ?? true;
         let termName: string;
         let nameIgnoredWarning: string | undefined;
+        let preloadedExisting: TerminalDetail | null = null;
+        let autoSeqBase: string | undefined;
+        let autoSeqNum: number | undefined;
 
         if (roleSpec.singleton) {
           if (seenSingletons.has(item.role)) {
@@ -949,9 +990,48 @@ export default function herdrOrchestrator(
         } else if (requestedName) {
           termName = requestedName;
         } else if (rawItems.length > 1) {
-          termName = `${roleSpec.terminal}-${idx + 1}`;
+          let nextSeq = (pendingSeqByBase.get(roleSpec.terminal) ?? 0) + 1;
+          while (seenTermNames.has(`${roleSpec.terminal}-${nextSeq}`)) {
+            nextSeq += 1;
+          }
+          pendingSeqByBase.set(roleSpec.terminal, nextSeq);
+          autoSeqBase = roleSpec.terminal;
+          autoSeqNum = nextSeq;
+          termName = `${roleSpec.terminal}-${nextSeq}`;
         } else {
-          termName = roleSpec.terminal;
+          const prevSeq = pendingSeqByBase.get(roleSpec.terminal) ?? 0;
+          if (prevSeq === 0) {
+            pendingSeqByBase.set(roleSpec.terminal, 1);
+            autoSeqBase = roleSpec.terminal;
+            autoSeqNum = 1;
+            termName = roleSpec.terminal;
+          } else {
+            let canReuseBase = false;
+            if (itemReuse) {
+              const baseExisting = await getTerminal(pi, roleSpec.terminal, 2000);
+              if (baseExisting && baseExisting.state === "live" && baseExisting.agentStatus !== "working") {
+                const compat = evaluateReuseCompatibility(
+                  true,
+                  item.role,
+                  expectedModel,
+                  baseExisting,
+                );
+                if (compat.canReuse) {
+                  canReuseBase = true;
+                  preloadedExisting = baseExisting;
+                }
+              }
+            }
+            if (canReuseBase) {
+              termName = roleSpec.terminal;
+            } else {
+              const nextSeq = prevSeq + 1;
+              pendingSeqByBase.set(roleSpec.terminal, nextSeq);
+              autoSeqBase = roleSpec.terminal;
+              autoSeqNum = nextSeq;
+              termName = `${roleSpec.terminal}-${nextSeq}`;
+            }
+          }
         }
 
         if (!TERMINAL_NAME_RE.test(termName)) {
@@ -976,7 +1056,8 @@ export default function herdrOrchestrator(
         prepared.push({
           role: item.role,
           task: item.task,
-          reuse: item.reuse ?? true,
+          title: taskTitle,
+          reuse: itemReuse,
           roleSpec,
           resolved,
           expectedModel,
@@ -984,14 +1065,16 @@ export default function herdrOrchestrator(
           promptAbs,
           nameIgnoredWarning,
           tierFallbackWarning,
-          existing: null,
+          existing: preloadedExisting,
           canReuseExisting: false,
+          autoSeqBase,
+          autoSeqNum,
         });
       }
 
       // Pre-flight check existing terminals so any working conflict aborts before launching any worker
       const existingList = await Promise.all(
-        prepared.map((p) => getTerminal(pi, p.termName, 2000)),
+        prepared.map((p) => (p.existing ? Promise.resolve(p.existing) : getTerminal(pi, p.termName, 2000))),
       );
       for (let i = 0; i < prepared.length; i++) {
         const existing = existingList[i];
@@ -1009,6 +1092,16 @@ export default function herdrOrchestrator(
         );
         prepared[i].canReuseExisting = compat.canReuse;
         prepared[i].recreatedReason = compat.recreatedReason;
+      }
+
+      // Commit auto-increment sequence numbers only after pre-flight succeeds
+      for (const item of prepared) {
+        if (item.autoSeqBase && typeof item.autoSeqNum === "number") {
+          const cur = nonSingletonSeqByBase.get(item.autoSeqBase) ?? 0;
+          if (item.autoSeqNum > cur) {
+            nonSingletonSeqByBase.set(item.autoSeqBase, item.autoSeqNum);
+          }
+        }
       }
 
       const callProtectedAddresses = new Set<string>();
@@ -1034,6 +1127,7 @@ export default function herdrOrchestrator(
       type DispatchedWorker = {
         role: string;
         termName: string;
+        title?: string;
         childAddress: string;
         reused: boolean;
         recreatedReason?: string;
@@ -1092,6 +1186,17 @@ export default function herdrOrchestrator(
               item.task,
               item.roleSpec.maxTurnsHint,
             );
+            if (item.title) {
+              try {
+                await pi.exec("hc", ["label", existing.address, `title=${item.title}`], {
+                  cwd: ctx.cwd,
+                  timeout: 2000,
+                  signal,
+                });
+              } catch {
+                // Non-fatal label update failure on reused terminal
+              }
+            }
             const sendRes = await pi.exec("hc", ["send", existing.address, "--", messageToSend], {
               cwd: ctx.cwd,
               timeout: 15000,
@@ -1105,6 +1210,7 @@ export default function herdrOrchestrator(
             return {
               role: item.role,
               termName: item.termName,
+              title: item.title,
               childAddress: existing.address,
               reused: true,
               tierId: item.resolved.tierId,
@@ -1166,6 +1272,9 @@ export default function herdrOrchestrator(
         }
         if (item.roleSpec.keepIdleSeconds !== undefined && item.roleSpec.keepIdleSeconds > 0) {
           labelArgs.push("--label", `keep_idle_sec=${item.roleSpec.keepIdleSeconds}`);
+        }
+        if (item.title) {
+          labelArgs.push("--label", `title=${item.title}`);
         }
 
         const runArgs: string[] = [
@@ -1268,6 +1377,7 @@ export default function herdrOrchestrator(
         return {
           role: item.role,
           termName: item.termName,
+          title: item.title,
           childAddress,
           reused: false,
           recreatedReason: item.recreatedReason,
@@ -1297,6 +1407,7 @@ export default function herdrOrchestrator(
           model: w.model,
           layout: w.layout,
           taskFile: w.taskFile,
+          ...(w.title ? { title: w.title } : {}),
           ...(w.recreatedReason ? { recreatedReason: w.recreatedReason } : {}),
           ...(w.nameIgnoredWarning ? { nameIgnoredWarning: w.nameIgnoredWarning } : {}),
           ...(w.tierFallbackWarning ? { tierFallbackWarning: w.tierFallbackWarning } : {}),
@@ -1385,6 +1496,7 @@ export default function herdrOrchestrator(
                 terminal: w.termName,
                 address: w.childAddress,
                 status: w.status ?? "working",
+                ...(w.title ? { title: w.title } : {}),
               })),
               waitTimeout: waitSec,
             },
