@@ -918,3 +918,263 @@ describe("End-to-End v2 Dispatcher: Parallel Inproc + P4 Recovery Bundle + Verif
     }
   });
 });
+
+describe("Hybrid smart routing (Strategy A) & inproc structured live telemetry", () => {
+  it("routes plain wait:true tasks to PTY when HC_TERMINAL_ID is set, and to inproc only when triggered", async () => {
+    const cwd = makeTempDir("herdr-routing-");
+    const agentDir = makeTempDir("herdr-routing-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "term-parent-1";
+
+    let inprocCalls = 0;
+    let ptyExecCalls = 0;
+    let dispatchTool:
+      | {
+          name: string;
+          execute: (
+            id: string,
+            params: Record<string, unknown>,
+            signal: AbortSignal | undefined,
+            onUpdate: ((u: { details?: Record<string, unknown> }) => void) | undefined,
+            ctx: Record<string, unknown>,
+          ) => Promise<{ details: Record<string, unknown> }>;
+        }
+      | undefined;
+
+    const fakePi = {
+      on: () => {},
+      registerTool: (t: typeof dispatchTool) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      registerCommand: () => {},
+      registerFlag: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async () => {
+        ptyExecCalls += 1;
+        return { code: 1, stdout: "", stderr: "PTY_SENTINEL" };
+      },
+    };
+
+    herdrOrchestrator(fakePi as never, {
+      inprocSessionFactory: async () => {
+        inprocCalls += 1;
+        return {
+          runTurn: async () => ({
+            report: "inproc ok",
+            reportStatus: "done" as const,
+            deliveredVia: "herdr_report" as const,
+            turns: 1,
+          }),
+          dispose: () => {},
+        };
+      },
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "google-vertex", id: "gemini-4-carbon" },
+      ui: {
+        setStatus: () => {},
+        notify: () => {},
+        select: async () => undefined,
+      },
+    };
+
+    try {
+      assert.ok(dispatchTool);
+
+      // 1) Plain wait:true scout with runtime: "auto" inside Herdr -> must NOT enter inproc!
+      await assert.rejects(
+        () =>
+          dispatchTool!.execute(
+            "route-plain",
+            { role: "scout", task: "find files", wait: true },
+            undefined,
+            undefined,
+            ctx,
+          ),
+      );
+      assert.equal(inprocCalls, 0);
+      assert.ok(ptyExecCalls > 0);
+
+      // 2) Explicit runtime: "inproc" -> MUST enter inproc!
+      inprocCalls = 0;
+      const explicitRes = await dispatchTool!.execute(
+        "route-explicit-inproc",
+        { role: "scout", task: "find files", runtime: "inproc", wait: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(explicitRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+
+      // 3) Explicit nodes / verify / overlay -> MUST enter inproc!
+      inprocCalls = 0;
+      const dagRes = await dispatchTool!.execute(
+        "route-dag",
+        {
+          nodes: [{ id: "s1", role: "scout", task: "scan" }],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(dagRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+
+      inprocCalls = 0;
+      const verifyRes = await dispatchTool!.execute(
+        "route-verify",
+        { role: "scout", task: "scan", verify: ["echo ok"] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(verifyRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+
+      inprocCalls = 0;
+      const overlayRes = await dispatchTool!.execute(
+        "route-overlay",
+        { role: "implementer", task: "edit", isolation: "overlay" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(overlayRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+
+      // 4) layout.defaultRuntime: "inproc" in .pi/harness.json -> plain wait:true enters inproc!
+      const cfgDir = path.join(cwd, ".pi");
+      fs.mkdirSync(cfgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cfgDir, "harness.json"),
+        JSON.stringify({ layout: { defaultRuntime: "inproc" } }),
+        "utf8",
+      );
+      inprocCalls = 0;
+      const defaultInprocRes = await dispatchTool!.execute(
+        "route-layout-default-inproc",
+        { role: "scout", task: "find files", wait: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(defaultInprocRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+
+  it("emits structured turn, activity, startedAt, runtime in onUpdate and durationMs on final workers", async () => {
+    const cwd = makeTempDir("herdr-tel-");
+    const agentDir = makeTempDir("herdr-tel-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "term-parent-tel";
+
+    let dispatchTool:
+      | {
+          name: string;
+          execute: (
+            id: string,
+            params: Record<string, unknown>,
+            signal: AbortSignal | undefined,
+            onUpdate: ((u: { details?: Record<string, unknown> }) => void) | undefined,
+            ctx: Record<string, unknown>,
+          ) => Promise<{ details: Record<string, unknown> }>;
+        }
+      | undefined;
+
+    const fakePi = {
+      on: () => {},
+      registerTool: (t: typeof dispatchTool) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      registerCommand: () => {},
+      registerFlag: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    };
+
+    herdrOrchestrator(fakePi as never, {
+      inprocSessionFactory: async (params) => ({
+        runTurn: async () => {
+          params.onProgress?.({ turn: 2, activity: "grep:foo" });
+          await new Promise((r) => setTimeout(r, 15));
+          return {
+            report: "done",
+            reportStatus: "done" as const,
+            deliveredVia: "herdr_report" as const,
+            turns: 2,
+          };
+        },
+        dispose: () => {},
+      }),
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "google-vertex", id: "gemini-4-carbon" },
+      ui: {
+        setStatus: () => {},
+        notify: () => {},
+        select: async () => undefined,
+      },
+    };
+
+    const updates: Array<Record<string, unknown>> = [];
+    try {
+      const res = await dispatchTool!.execute(
+        "tel-1",
+        {
+          nodes: [{ id: "n1", role: "scout", task: "scan" }],
+        },
+        undefined,
+        (u) => {
+          if (u.details) updates.push(u.details);
+        },
+        ctx,
+      );
+      assert.equal(res.details.status, "completed");
+
+      const runningWithProgress = updates.find((u) => {
+        const terms = u.terminals as Array<Record<string, unknown>> | undefined;
+        return terms?.some(
+          (t) =>
+            t.id === "n1" &&
+            t.runtime === "inproc" &&
+            t.turn === 2 &&
+            t.activity === "grep:foo" &&
+            typeof t.startedAt === "number",
+        );
+      });
+      assert.ok(
+        runningWithProgress,
+        `Expected an onUpdate with structured turn/activity/startedAt/runtime, got: ${JSON.stringify(updates)}`,
+      );
+
+      const workers = res.details.workers as Array<Record<string, unknown>>;
+      assert.equal(workers.length, 1);
+      assert.equal(typeof workers[0].startedAt, "number");
+      assert.equal(typeof workers[0].finishedAt, "number");
+      assert.equal(typeof workers[0].durationMs, "number");
+      assert.ok((workers[0].durationMs as number) >= 0);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+});

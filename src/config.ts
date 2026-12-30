@@ -182,6 +182,7 @@ export interface LayoutConfig {
   taskFileLineThreshold: number;
   defaultWaitTimeout: number;
   autoCloseOnDone: boolean;
+  defaultRuntime?: WorkerRuntimeMode;
   maxTaskFiles?: number;
   notifyParent?: boolean;
   taskDir?: string;
@@ -419,6 +420,12 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     }
     if (typeof layer.layout.autoCloseOnDone === "boolean") {
       target.layout.autoCloseOnDone = layer.layout.autoCloseOnDone;
+    }
+    if (
+      typeof layer.layout.defaultRuntime === "string" &&
+      VALID_RUNTIME.has(layer.layout.defaultRuntime)
+    ) {
+      target.layout.defaultRuntime = layer.layout.defaultRuntime;
     }
     if (
       typeof layer.layout.maxTaskFiles === "number" &&
@@ -703,6 +710,7 @@ function createBaseConfig(): HarnessConfig {
       taskFileLineThreshold: 40,
       defaultWaitTimeout: 600,
       autoCloseOnDone: true,
+      defaultRuntime: "auto",
       maxTaskFiles: 60,
       notifyParent: false,
     },

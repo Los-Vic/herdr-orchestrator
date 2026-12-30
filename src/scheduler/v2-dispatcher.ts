@@ -323,6 +323,10 @@ export async function executeV2Dispatch(
   }
 
   const liveActivityById = new Map<string, string>();
+  const nodeLiveTel = new Map<
+    string,
+    { turn: number; activity: string; startedAt: number | null; finishedAt: number | null }
+  >();
   let latestSnapshot: ReadonlyArray<{ id: string; role: string; state: string }> = dagNodes.map(
     (n) => ({ id: n.id, role: n.role, state: "pending" }),
   );
@@ -355,13 +359,24 @@ export async function executeV2Dispatch(
         phase: "inproc-dag",
         completed: completedCount,
         total: dagNodes.length,
-        terminals: dagNodes.map((n) => ({
-          role: n.role,
-          terminal: n.meta.workerLabel,
-          address: `inproc:${n.id}`,
-          status: latestSnapshot.find((s) => s.id === n.id)?.state ?? "pending",
-          ...(n.meta.title ? { title: n.meta.title } : {}),
-        })),
+        terminals: dagNodes.map((n) => {
+          const state = latestSnapshot.find((s) => s.id === n.id)?.state ?? "pending";
+          const live = nodeLiveTel.get(n.id);
+          return {
+            id: n.id,
+            role: n.role,
+            terminal: n.meta.workerLabel,
+            address: `inproc:${n.id}`,
+            runtime: "inproc",
+            isolation: n.meta.isolation,
+            status: state,
+            ...(n.meta.title ? { title: n.meta.title } : {}),
+            ...(live && live.turn > 0 ? { turn: live.turn } : {}),
+            ...(state === "running" && live?.activity ? { activity: live.activity } : {}),
+            ...(live?.startedAt ? { startedAt: live.startedAt } : {}),
+            ...(live?.finishedAt ? { finishedAt: live.finishedAt } : {}),
+          };
+        }),
       },
     });
   };
@@ -384,6 +399,13 @@ export async function executeV2Dispatch(
       },
       executeNode: async (node, interpolatedTask, sig) => {
         const { meta } = node;
+        nodeLiveTel.set(node.id, {
+          turn: 0,
+          activity: "starting",
+          startedAt: Date.now(),
+          finishedAt: null,
+        });
+        emitProgressUpdate();
         const overlay = node.usesOverlay ? new CowOverlay(node.id, ctx.cwd) : undefined;
         const handle = await sessionFactory({
           workerId: node.id,
@@ -396,6 +418,11 @@ export async function executeV2Dispatch(
           promptAbs: meta.promptAbs,
           ctx,
           onProgress: (prog) => {
+            const cur = nodeLiveTel.get(node.id);
+            if (cur) {
+              cur.turn = prog.turn;
+              cur.activity = prog.activity;
+            }
             liveActivityById.set(node.id, `t${prog.turn}:${prog.activity}`);
             emitProgressUpdate();
           },
@@ -422,6 +449,9 @@ export async function executeV2Dispatch(
             handle.dispose();
           }
 
+          const curDone = nodeLiveTel.get(node.id);
+          if (curDone && !curDone.finishedAt) curDone.finishedAt = Date.now();
+
           return {
             status: nodeStatus,
             report: turnRes.report,
@@ -444,6 +474,8 @@ export async function executeV2Dispatch(
             },
           };
         } catch (err) {
+          const curErr = nodeLiveTel.get(node.id);
+          if (curErr && !curErr.finishedAt) curErr.finishedAt = Date.now();
           openSessions.delete(handle);
           handle.dispose();
           if (timedOut) {
@@ -744,6 +776,10 @@ export async function executeV2Dispatch(
           ? "blocked"
           : data?.reportStatus;
 
+      const live = nodeLiveTel.get(node.id);
+      const nodeDurationMs =
+        live?.startedAt && live?.finishedAt ? Math.max(0, live.finishedAt - live.startedAt) : undefined;
+
       return {
         id: node.id,
         status: mappedStatus,
@@ -761,6 +797,9 @@ export async function executeV2Dispatch(
         ...(node.meta.tierFallbackWarning
           ? { tierFallbackWarning: node.meta.tierFallbackWarning }
           : {}),
+        ...(live?.startedAt ? { startedAt: live.startedAt } : {}),
+        ...(live?.finishedAt ? { finishedAt: live.finishedAt } : {}),
+        ...(nodeDurationMs !== undefined ? { durationMs: nodeDurationMs } : {}),
         ...(data?.turns !== undefined ? { turns: data.turns } : {}),
         ...(data?.modifiedFiles && data.modifiedFiles.length > 0
           ? { modifiedFiles: data.modifiedFiles }

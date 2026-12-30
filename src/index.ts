@@ -1211,8 +1211,16 @@ export default function herdrOrchestrator(
         isBatchMode || forceSyncForV2 ? (params.wait ?? true) : (params.wait ?? false);
 
       // Decide whether this call executes via the v2 in-process DAG/CoW engine
+      const layoutDefaultRuntime = config.layout.defaultRuntime ?? "auto";
       const itemRuntimes: WorkerRuntimeMode[] = rawItems.map((item) => {
-        const r = (item.runtime ?? params.runtime ?? config.roles[item.role]?.runtime ?? "auto")
+        const roleRuntime = config.roles[item.role]?.runtime;
+        const r = (
+          item.runtime ??
+          params.runtime ??
+          (roleRuntime && roleRuntime !== "auto" ? roleRuntime : undefined) ??
+          (layoutDefaultRuntime !== "auto" ? layoutDefaultRuntime : undefined) ??
+          "auto"
+        )
           .trim()
           .toLowerCase();
         return r === "inproc" || r === "pty" ? r : "auto";
@@ -1220,6 +1228,22 @@ export default function herdrOrchestrator(
 
       const anyExplicitInproc = itemRuntimes.includes("inproc");
       const anyExplicitPty = itemRuntimes.includes("pty");
+
+      const writableSingletonRolesSeen = new Set<string>();
+      let hasParallelWritableSingletons = false;
+      if (rawItems.length > 1) {
+        for (const item of rawItems) {
+          const spec = config.roles[item.role];
+          if (spec?.writable && spec?.singleton) {
+            if (writableSingletonRolesSeen.has(item.role)) {
+              hasParallelWritableSingletons = true;
+              break;
+            }
+            writableSingletonRolesSeen.add(item.role);
+          }
+        }
+      }
+      const hasHerdrPty = Boolean(process.env.HC_TERMINAL_ID);
 
       if ((anyExplicitInproc || hasExplicitDagOrVerify) && !inprocAvailable) {
         throw new Error(
@@ -1230,7 +1254,10 @@ export default function herdrOrchestrator(
       const useV2InprocEngine =
         inprocAvailable &&
         !anyExplicitPty &&
-        (hasExplicitDagOrVerify || anyExplicitInproc || shouldWait);
+        (hasExplicitDagOrVerify ||
+          anyExplicitInproc ||
+          hasParallelWritableSingletons ||
+          !hasHerdrPty);
 
       if (useV2InprocEngine) {
         const defaultTimeout = Math.max(
