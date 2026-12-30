@@ -66,9 +66,56 @@ interface RawHerdrAppStatus {
   focused_pane?: string | null;
 }
 
-function stripMachinePrefix(id: string): string {
+export function stripMachinePrefix(id: string): string {
   const idx = id.indexOf("/");
   return idx >= 0 ? id.slice(idx + 1) : id;
+}
+
+/**
+ * Returns true when an existing terminal explicitly belongs to a different parent
+ * session (`orchestrator.parent` label or `parent` address differs from `parentAddress`).
+ * Unowned terminals (neither `orchestrator.parent` nor `parent` set) return false for
+ * backwards compatibility with legacy / manually created panes.
+ */
+export function isForeignOwnedTerminal(
+  existing: TerminalDetail | null | undefined,
+  parentAddress: string | null | undefined,
+): boolean {
+  if (!existing || !parentAddress) return false;
+  const self = stripMachinePrefix(parentAddress.trim());
+  if (!self) return false;
+  const rawOwner =
+    existing.labels?.["orchestrator.parent"]?.trim() || existing.parent?.trim() || "";
+  if (!rawOwner) return false;
+  return stripMachinePrefix(rawOwner) !== self;
+}
+
+/**
+ * Builds a deterministic, <= 32-char terminal name scoped to `parentAddress`
+ * (e.g. `impl` + `t40` -> `impl-t40`) matching `/^[a-z0-9][a-z0-9_-]{0,31}$/`.
+ */
+export function buildParentScopedTerminalName(
+  baseName: string,
+  parentAddress: string,
+  collisionIndex?: number,
+): string {
+  const rawParent = stripMachinePrefix(String(parentAddress || "").trim())
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const slug = (rawParent || "p").slice(-16).replace(/^-+|-+$/g, "") || "p";
+  const extra =
+    typeof collisionIndex === "number" && collisionIndex >= 2 ? `-${collisionIndex}` : "";
+  const suffix = `-${slug}${extra}`;
+  const cleanBase =
+    String(baseName || "w")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "w";
+  const maxBaseLen = Math.max(1, 32 - suffix.length);
+  const clampedBase = cleanBase.slice(0, maxBaseLen).replace(/-+$/g, "") || "w";
+  return `${clampedBase}${suffix}`;
 }
 
 export async function getWindowFocusStatus(

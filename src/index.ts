@@ -20,6 +20,7 @@ import { registerOrchestratorGuards } from "./guards.ts";
 import {
   type TerminalDetail,
   attachSplitLayout,
+  buildParentScopedTerminalName,
   closeWorkerTerminal,
   focusTerminalPane,
   getKeepIdleMs,
@@ -27,6 +28,7 @@ import {
   getTerminal,
   getWindowFocusStatus,
   isChildTurnSettled,
+  isForeignOwnedTerminal,
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
@@ -389,9 +391,16 @@ function evaluateReuseCompatibility(
   roleId: string,
   expectedModel: string,
   existing: TerminalDetail | null,
+  parentAddress?: string,
 ): { canReuse: boolean; recreatedReason?: string } {
   if (!reuseRequested || !existing || existing.state !== "live") {
     return { canReuse: false };
+  }
+  if (parentAddress && isForeignOwnedTerminal(existing, parentAddress)) {
+    return {
+      canReuse: false,
+      recreatedReason: "foreign-owner",
+    };
   }
   if (existing.labels.role && existing.labels.role !== roleId) {
     return {
@@ -446,6 +455,7 @@ export default function herdrOrchestrator(
   const minTurnByAddress = new Map<string, number>();
   const idleSinceByAddress = new Map<string, number>();
   const nonSingletonSeqByBase = new Map<string, number>();
+  const scopedSingletonNameByRole = new Map<string, string>();
   let reapQueue: Promise<void> = Promise.resolve();
 
   registerOrchestratorGuards(pi, currentRole, {
@@ -475,6 +485,7 @@ export default function herdrOrchestrator(
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
     nonSingletonSeqByBase.clear();
+    scopedSingletonNameByRole.clear();
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -485,6 +496,7 @@ export default function herdrOrchestrator(
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
     nonSingletonSeqByBase.clear();
+    scopedSingletonNameByRole.clear();
 
     if (currentRole) {
       await refreshFooterStatus(pi, ctx, currentRole, undefined, footerTracker);
@@ -1018,6 +1030,7 @@ export default function herdrOrchestrator(
         recreatedReason?: string;
         autoSeqBase?: string;
         autoSeqNum?: number;
+        rememberScopedSingleton?: string;
       };
 
       const seenTermNames = new Set<string>();
@@ -1066,7 +1079,22 @@ export default function herdrOrchestrator(
           if (requestedName && requestedName !== roleSpec.terminal) {
             nameIgnoredWarning = `角色 "${item.role}" 为单例模式（singleton: true），已忽略自定义 name "${requestedName}" 并使用固定终端名 "${roleSpec.terminal}"。`;
           }
-          termName = roleSpec.terminal;
+          const stickyScoped = scopedSingletonNameByRole.get(item.role);
+          if (stickyScoped) {
+            const stickyExisting = await getTerminal(pi, stickyScoped, 2000);
+            if (
+              stickyExisting &&
+              stickyExisting.state === "live" &&
+              !isForeignOwnedTerminal(stickyExisting, parentAddress)
+            ) {
+              termName = stickyScoped;
+              preloadedExisting = stickyExisting;
+            } else {
+              termName = roleSpec.terminal;
+            }
+          } else {
+            termName = roleSpec.terminal;
+          }
         } else if (requestedName) {
           termName = requestedName;
         } else if (rawItems.length > 1) {
@@ -1089,12 +1117,18 @@ export default function herdrOrchestrator(
             let canReuseBase = false;
             if (itemReuse) {
               const baseExisting = await getTerminal(pi, roleSpec.terminal, 2000);
-              if (baseExisting && baseExisting.state === "live" && baseExisting.agentStatus !== "working") {
+              if (
+                baseExisting &&
+                baseExisting.state === "live" &&
+                baseExisting.agentStatus !== "working" &&
+                !isForeignOwnedTerminal(baseExisting, parentAddress)
+              ) {
                 const compat = evaluateReuseCompatibility(
                   true,
                   item.role,
                   expectedModel,
                   baseExisting,
+                  parentAddress,
                 );
                 if (compat.canReuse) {
                   canReuseBase = true;
@@ -1152,12 +1186,45 @@ export default function herdrOrchestrator(
         });
       }
 
-      // Pre-flight check existing terminals so any working conflict aborts before launching any worker
+      // Pre-flight check existing terminals so any working conflict aborts before launching any worker.
+      // When a terminal name is owned by another parent session (cross-space/cross-session collision),
+      // never block on, reuse, interrupt, or close it — isolate into a parent-scoped name instead.
       const existingList = await Promise.all(
         prepared.map((p) => (p.existing ? Promise.resolve(p.existing) : getTerminal(pi, p.termName, 2000))),
       );
       for (let i = 0; i < prepared.length; i++) {
-        const existing = existingList[i];
+        let existing = existingList[i];
+        if (isForeignOwnedTerminal(existing, parentAddress)) {
+          const originalName = prepared[i].termName;
+          let resolvedName = "";
+          let resolvedExisting: TerminalDetail | null = null;
+          for (let attempt = 1; attempt <= 20; attempt++) {
+            const candidate = buildParentScopedTerminalName(
+              originalName,
+              parentAddress,
+              attempt === 1 ? undefined : attempt,
+            );
+            if (seenTermNames.has(candidate)) continue;
+            const candidateExisting = await getTerminal(pi, candidate, 2000);
+            if (isForeignOwnedTerminal(candidateExisting, parentAddress)) continue;
+            resolvedName = candidate;
+            resolvedExisting = candidateExisting;
+            break;
+          }
+          if (!resolvedName) {
+            throw new Error(
+              `终端 "${originalName}" 归属其他父会话，且未能分配可用的父会话隔离名称。`,
+            );
+          }
+          seenTermNames.delete(originalName);
+          seenTermNames.add(resolvedName);
+          prepared[i].termName = resolvedName;
+          existing = resolvedExisting;
+          if (prepared[i].roleSpec.singleton) {
+            prepared[i].rememberScopedSingleton = resolvedName;
+          }
+        }
+
         prepared[i].existing = existing;
         if (existing && existing.state === "live" && existing.agentStatus === "working") {
           throw new Error(
@@ -1169,18 +1236,22 @@ export default function herdrOrchestrator(
           prepared[i].role,
           prepared[i].expectedModel,
           existing,
+          parentAddress,
         );
         prepared[i].canReuseExisting = compat.canReuse;
         prepared[i].recreatedReason = compat.recreatedReason;
       }
 
-      // Commit auto-increment sequence numbers only after pre-flight succeeds
+      // Commit auto-increment sequence numbers and sticky scoped singleton names after pre-flight succeeds
       for (const item of prepared) {
         if (item.autoSeqBase && typeof item.autoSeqNum === "number") {
           const cur = nonSingletonSeqByBase.get(item.autoSeqBase) ?? 0;
           if (item.autoSeqNum > cur) {
             nonSingletonSeqByBase.set(item.autoSeqBase, item.autoSeqNum);
           }
+        }
+        if (item.rememberScopedSingleton) {
+          scopedSingletonNameByRole.set(item.role, item.rememberScopedSingleton);
         }
       }
 
@@ -1314,12 +1385,14 @@ export default function herdrOrchestrator(
             };
           }
 
-          const tabCtx = await getTabPaneContext(pi, parentAddress);
-          const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
-          await closeWorkerTerminal(pi, existing, oldPane);
-          minTurnByAddress.delete(existing.address);
-          idleSinceByAddress.delete(existing.address);
-        } else if (existing) {
+          if (!isForeignOwnedTerminal(existing, parentAddress)) {
+            const tabCtx = await getTabPaneContext(pi, parentAddress);
+            const oldPane = tabCtx?.allPaneByTerminal.get(existing.address);
+            await closeWorkerTerminal(pi, existing, oldPane);
+            minTurnByAddress.delete(existing.address);
+            idleSinceByAddress.delete(existing.address);
+          }
+        } else if (existing && !isForeignOwnedTerminal(existing, parentAddress)) {
           await pi.exec("hc", ["rm", existing.address], { timeout: 2000 });
           minTurnByAddress.delete(existing.address);
           idleSinceByAddress.delete(existing.address);

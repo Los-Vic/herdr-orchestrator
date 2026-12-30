@@ -84,8 +84,10 @@ const { registerOrchestratorGuards, stripShellDataPayloads } = await import("../
 const {
   adoptTerminalWithLabels,
   attachSplitLayout,
+  buildParentScopedTerminalName,
   closeWorkerTerminal,
   isChildAutoReapable,
+  isForeignOwnedTerminal,
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
@@ -4320,6 +4322,289 @@ describe("fresh launch early-exit self-heal and report slot cleanup", () => {
       assert.equal(calls.filter((c) => c.startsWith("hc run ")).length, 0);
     } finally {
       h.cleanup();
+    }
+  });
+});
+
+describe("cross-session per-parent terminal ownership isolation", () => {
+  it("buildParentScopedTerminalName & isForeignOwnedTerminal normalize machine prefixes and length", () => {
+    assert.equal(buildParentScopedTerminalName("impl", "t40"), "impl-t40");
+    assert.equal(buildParentScopedTerminalName("impl", "local/T51"), "impl-t51");
+    assert.equal(buildParentScopedTerminalName("impl", "t40", 2), "impl-t40-2");
+    const longName = buildParentScopedTerminalName("very-long-implementer-terminal-name", "parent-session-99");
+    assert.ok(longName.length <= 32, `expected <= 32 chars, got ${longName.length}: ${longName}`);
+    assert.match(longName, /^[a-z0-9][a-z0-9_-]{0,31}$/);
+
+    const makeDetail = (ownerLabel?: string, parent?: string | null) => ({
+      address: "t-x",
+      name: "impl",
+      parent: parent ?? null,
+      state: "live",
+      agentStatus: "working",
+      turn: 1,
+      labels: ownerLabel ? { "orchestrator.parent": ownerLabel } : {},
+    });
+    assert.equal(isForeignOwnedTerminal(makeDetail("t51"), "t40"), true);
+    assert.equal(isForeignOwnedTerminal(makeDetail("local/t51"), "t51"), false);
+    assert.equal(isForeignOwnedTerminal(makeDetail(undefined, "t51"), "t40"), true);
+    assert.equal(isForeignOwnedTerminal(makeDetail(undefined, null), "t40"), false);
+  });
+
+  it("isolates singleton role into parent-scoped terminal instead of colliding with foreign working or idle terminal, and reuses own scoped terminal stickily", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-iso-agent-");
+    const cwd = makeTempDir("herdr-iso-cwd-");
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        layout: {
+          maxStackPanes: 3,
+          taskFileThreshold: 5000,
+          taskFileLineThreshold: 100,
+          defaultWaitTimeout: 60,
+          autoCloseOnDone: true,
+        },
+        tiers: {
+          fast: { provider: "openai", model: "gpt-5", thinking: "high" },
+        },
+        roles: {
+          implementer: {
+            tier: "fast",
+            terminal: "impl",
+            placement: "split",
+            writable: true,
+            singleton: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+    invalidateHarnessConfigCache();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "t40";
+
+    const terminals = new Map<string, any>([
+      [
+        "impl",
+        {
+          address: "t-foreign",
+          name: "impl",
+          parent: "t51",
+          state: "live",
+          status: "working",
+          turn: 2,
+          labels: {
+            role: "implementer",
+            model: "openai/gpt-5:high",
+            "orchestrator.parent": "t51",
+            writable: "true",
+          },
+        },
+      ],
+    ]);
+    const killedOrClosed: string[] = [];
+    const sentTargets: string[] = [];
+    const launchedNames: string[] = [];
+
+    let dispatchTool: any = null;
+    const fakePi: any = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      registerTool: (t: any) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      on: () => {},
+      getThinkingLevel: () => "high",
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "get") {
+          const target = args[1];
+          const found =
+            terminals.get(target) ??
+            [...terminals.values()].find((v) => v.address === target) ??
+            null;
+          return found
+            ? { code: 0, stdout: JSON.stringify(found), stderr: "" }
+            : { code: 1, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "hc" && (args[0] === "kill" || args[0] === "rm")) {
+          killedOrClosed.push(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "run") {
+          const nameIdx = args.indexOf("--name");
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : "unknown";
+          launchedNames.push(name);
+          const rec = {
+            address: "t-own-1",
+            name,
+            parent: "t40",
+            state: "live",
+            status: "idle",
+            turn: 0,
+            labels: {
+              role: "implementer",
+              model: "openai/gpt-5:high",
+              "orchestrator.parent": "t40",
+              writable: "true",
+            },
+          };
+          terminals.set(name, rec);
+          return { code: 0, stdout: JSON.stringify({ address: rec.address }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait") {
+          return { code: 0, stdout: JSON.stringify({ status: "idle", turn: 0 }), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          sentTargets.push(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr-app" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              spaces: [
+                {
+                  id: "sp1",
+                  tabs: [
+                    {
+                      id: "tb1",
+                      terminals: [{ terminal: "t40", pane: "pane-t40" }],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    try {
+      herdrOrchestrator(fakePi);
+      const ctx: any = { cwd, model: { provider: "openai", id: "gpt-5" }, thinkingLevel: "high" };
+
+      // 1. Foreign `impl` (owned by t51, working) must NOT block t40 — t40 auto-isolates to `impl-t40`
+      const r1 = await dispatchTool.execute(
+        "iso-1",
+        { role: "implementer", task: "do part 1", wait: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r1.details.terminal, "impl-t40");
+      assert.equal(r1.details.reused, false);
+      assert.deepEqual(launchedNames, ["impl-t40"]);
+      assert.deepEqual(killedOrClosed, []);
+      assert.deepEqual(sentTargets, ["t-own-1"]);
+
+      // 2. Even if foreign `impl` later disappears, t40 stickily reuses its own live `impl-t40`
+      terminals.delete("impl");
+      const r2 = await dispatchTool.execute(
+        "iso-2",
+        { role: "implementer", task: "do part 2", wait: false, reuse: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(r2.details.terminal, "impl-t40");
+      assert.equal(r2.details.reused, true);
+      assert.deepEqual(launchedNames, ["impl-t40"]);
+      assert.deepEqual(killedOrClosed, []);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+    }
+  });
+
+  it("does not hijack or close a foreign idle terminal and guards still lock parent when own scoped writer is working", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-iso-guard-agent-");
+    const cwd = makeTempDir("herdr-iso-guard-cwd-");
+    fs.writeFileSync(
+      path.join(agentDir, "harness.json"),
+      JSON.stringify({
+        layout: {
+          maxStackPanes: 3,
+          taskFileThreshold: 5000,
+          taskFileLineThreshold: 100,
+          defaultWaitTimeout: 60,
+          autoCloseOnDone: true,
+        },
+        tiers: {
+          fast: { provider: "openai", model: "gpt-5", thinking: "high" },
+        },
+        roles: {
+          implementer: {
+            tier: "fast",
+            terminal: "impl",
+            placement: "split",
+            writable: true,
+            singleton: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+    invalidateHarnessConfigCache();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "t40";
+
+    let parentHandler: ((event: any, ctx: any) => Promise<any>) | null = null;
+    const parentPi: any = {
+      on: (event: string, fn: any) => {
+        if (event === "tool_call") parentHandler = fn;
+      },
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "get" && args[1] === "impl") {
+          // Foreign working impl owned by t51
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "t-foreign",
+              name: "impl",
+              parent: "t51",
+              state: "live",
+              status: "working",
+              labels: { "orchestrator.parent": "t51", writable: "true" },
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get" && args[1] === "impl-t40") {
+          // Own working scoped impl-t40 owned by t40
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              address: "t-own",
+              name: "impl-t40",
+              parent: "t40",
+              state: "live",
+              status: "working",
+              labels: { "orchestrator.parent": "t40", writable: "true" },
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    };
+
+    try {
+      registerOrchestratorGuards(parentPi, null, { hasMaybeActiveChildren: () => true });
+      const res = await parentHandler!({ toolName: "edit", input: { path: "src/index.ts" } }, { cwd });
+      assert.equal(res?.block, true);
+      assert.match(String(res?.reason), /impl-t40/);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
     }
   });
 });

@@ -6,7 +6,13 @@ import {
   getTaskStorageDir,
   loadHarnessConfigCached,
 } from "./config.ts";
-import { type TerminalDetail, getTerminal, listChildTerminals } from "./herdr-cli.ts";
+import {
+  type TerminalDetail,
+  buildParentScopedTerminalName,
+  getTerminal,
+  listChildTerminals,
+  stripMachinePrefix,
+} from "./herdr-cli.ts";
 
 const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
 const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n]|\$\(|\`)\s*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
@@ -247,16 +253,31 @@ async function findActiveWritableChild(
 
   const hasNonSingletonWritable = writableRoles.some((r) => !r.singleton);
   if (!hasNonSingletonWritable) {
-    const uniqueNames = [...new Set(writableRoles.map((r) => r.terminal))];
-    const details = await Promise.all(uniqueNames.map((name) => getTerminal(pi, name, 1500)));
-    const byName = details.find(
-      (d): d is TerminalDetail =>
-        d !== null &&
-        d.state === "live" &&
-        d.agentStatus === "working" &&
-        (d.parent === parentAddress || d.labels["orchestrator.parent"] === parentAddress),
-    );
-    if (byName) return byName;
+    const selfParent = stripMachinePrefix(parentAddress.trim());
+    const isOwnWorking = (d: TerminalDetail | null): d is TerminalDetail => {
+      if (!d || d.state !== "live" || d.agentStatus !== "working") return false;
+      const owner = d.labels["orchestrator.parent"]?.trim() || d.parent?.trim() || "";
+      return Boolean(owner && stripMachinePrefix(owner) === selfParent);
+    };
+
+    const baseNames = [...new Set(writableRoles.map((r) => r.terminal))];
+    const baseDetails = await Promise.all(baseNames.map((name) => getTerminal(pi, name, 1500)));
+    const ownedBase = baseDetails.find(isOwnWorking);
+    if (ownedBase) return ownedBase;
+
+    const baseSet = new Set(baseNames);
+    const scopedNames = [
+      ...new Set(
+        writableRoles
+          .map((r) => buildParentScopedTerminalName(r.terminal, parentAddress))
+          .filter((name) => !baseSet.has(name)),
+      ),
+    ];
+    if (scopedNames.length > 0) {
+      const scopedDetails = await Promise.all(scopedNames.map((name) => getTerminal(pi, name, 1500)));
+      const ownedScoped = scopedDetails.find(isOwnWorking);
+      if (ownedScoped) return ownedScoped;
+    }
     return undefined;
   }
 
