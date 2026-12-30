@@ -5,6 +5,10 @@ import path from "node:path";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type PlacementMode = "split" | "tab" | "bg";
+export type WorkerRuntimeMode = "auto" | "inproc" | "pty";
+export type IsolationMode = "none" | "overlay";
+export type VcsMode = "auto" | "perforce" | "git" | "none";
+export type PerforceChangelistPolicy = "isolated" | "default" | "offline";
 
 export const VALID_THINKING: ReadonlySet<string> = new Set<ThinkingLevel>([
   "off",
@@ -15,6 +19,34 @@ export const VALID_THINKING: ReadonlySet<string> = new Set<ThinkingLevel>([
   "xhigh",
   "max",
 ]);
+export const VALID_RUNTIME: ReadonlySet<string> = new Set<WorkerRuntimeMode>([
+  "auto",
+  "inproc",
+  "pty",
+]);
+export const VALID_ISOLATION: ReadonlySet<string> = new Set<IsolationMode>(["none", "overlay"]);
+export const VALID_VCS_MODE: ReadonlySet<string> = new Set<VcsMode>([
+  "auto",
+  "perforce",
+  "git",
+  "none",
+]);
+export const VALID_P4_CL_POLICY: ReadonlySet<string> = new Set<PerforceChangelistPolicy>([
+  "isolated",
+  "default",
+  "offline",
+]);
+
+export interface PerforceVcsConfig {
+  changelistPolicy: PerforceChangelistPolicy;
+  warnMissingUnityMeta: boolean;
+  timeoutMs: number;
+}
+
+export interface VcsConfig {
+  mode: VcsMode;
+  perforce: PerforceVcsConfig;
+}
 
 export interface TierSpec {
   provider: string;
@@ -43,16 +75,22 @@ export interface RoleSpec {
   keepIdleSeconds?: number;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
+  runtime?: WorkerRuntimeMode;
+  isolation?: IsolationMode;
+  verify?: string[];
+  maxRepairTurns?: number;
 }
 
 export const BUILTIN_ROLES: Readonly<Record<string, RoleSpec>> = Object.freeze({
   implementer: {
-    description: "可写实现角色（按确定性施工单修改代码与配置）",
+    description: "可写实现角色（inproc 模式下支持 CoW Overlay 多实例并发，PTY 模式下保持单写者安全）",
     tier: "fast",
     terminal: "impl",
     placement: "split",
     writable: true,
     singleton: true,
+    runtime: "auto",
+    isolation: "overlay",
   },
   scout: {
     description: "只读侦察角色（检索文档、代码与调用链）",
@@ -61,6 +99,7 @@ export const BUILTIN_ROLES: Readonly<Record<string, RoleSpec>> = Object.freeze({
     placement: "split",
     writable: false,
     singleton: false,
+    runtime: "auto",
     maxTurnsHint: 12,
     tools: ["read", "grep", "find", "ls", "bash"],
   },
@@ -71,7 +110,8 @@ export const BUILTIN_ROLES: Readonly<Record<string, RoleSpec>> = Object.freeze({
     terminal: "review",
     placement: "split",
     writable: false,
-    singleton: true,
+    singleton: false,
+    runtime: "auto",
     maxTurnsHint: 12,
     tools: ["read", "grep", "find", "ls", "bash"],
   },
@@ -124,6 +164,7 @@ export function cloneRoleSpec(spec: RoleSpec): RoleSpec {
   return {
     ...spec,
     tools: spec.tools ? [...spec.tools] : undefined,
+    verify: spec.verify ? [...spec.verify] : undefined,
   };
 }
 
@@ -151,6 +192,7 @@ export interface HarnessConfig {
   layout: LayoutConfig;
   tiers: Record<string, TierSpec>;
   roles: Record<string, RoleSpec>;
+  vcs?: VcsConfig;
 }
 
 export interface PartialRoleSpec {
@@ -169,6 +211,10 @@ export interface PartialRoleSpec {
   keepIdleSeconds?: number | null;
   allowGitCommit?: boolean;
   allowNestedDispatch?: boolean;
+  runtime?: WorkerRuntimeMode | null;
+  isolation?: IsolationMode | null;
+  verify?: string[] | null;
+  maxRepairTurns?: number | null;
 }
 
 export interface RawHarnessFile {
@@ -176,6 +222,10 @@ export interface RawHarnessFile {
   layout?: Partial<LayoutConfig>;
   tiers?: Record<string, Partial<TierSpec> | null>;
   roles?: Record<string, PartialRoleSpec | null>;
+  vcs?: {
+    mode?: VcsMode;
+    perforce?: Partial<PerforceVcsConfig>;
+  };
 }
 
 export function getAgentDir(): string {
@@ -246,6 +296,10 @@ export function getTaskStorageDir(cwd: string, config: HarnessConfig): string {
 
 export function getReportsStorageDir(cwd: string, config: HarnessConfig): string {
   return path.join(getTaskStorageDir(cwd, config), "reports");
+}
+
+export function getOverlaysStorageDir(cwd: string, config: HarnessConfig): string {
+  return path.join(getTaskStorageDir(cwd, config), "overlays");
 }
 
 export function shouldAutoCloseRole(
@@ -381,6 +435,30 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     }
   }
 
+  if (layer.vcs) {
+    if (!target.vcs) {
+      target.vcs = {
+        mode: "auto",
+        perforce: { changelistPolicy: "isolated", warnMissingUnityMeta: true, timeoutMs: 10000 },
+      };
+    }
+    if (layer.vcs.mode && VALID_VCS_MODE.has(layer.vcs.mode)) {
+      target.vcs.mode = layer.vcs.mode;
+    }
+    if (layer.vcs.perforce) {
+      const p4 = layer.vcs.perforce;
+      if (p4.changelistPolicy && VALID_P4_CL_POLICY.has(p4.changelistPolicy)) {
+        target.vcs.perforce.changelistPolicy = p4.changelistPolicy;
+      }
+      if (typeof p4.warnMissingUnityMeta === "boolean") {
+        target.vcs.perforce.warnMissingUnityMeta = p4.warnMissingUnityMeta;
+      }
+      if (typeof p4.timeoutMs === "number" && Number.isFinite(p4.timeoutMs) && p4.timeoutMs >= 1000) {
+        target.vcs.perforce.timeoutMs = Math.floor(p4.timeoutMs);
+      }
+    }
+  }
+
   if (layer.commands) {
     for (const [cmd, spec] of Object.entries(layer.commands)) {
       if (spec === null) {
@@ -512,6 +590,50 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         spec.description === null ? undefined : (spec.description ?? prev?.description);
       const prompt = spec.prompt === null ? undefined : (spec.prompt ?? prev?.prompt);
 
+      let runtime: WorkerRuntimeMode | undefined;
+      if (spec.runtime === null) {
+        runtime = undefined;
+      } else if (spec.runtime && VALID_RUNTIME.has(spec.runtime)) {
+        runtime = spec.runtime;
+      } else {
+        runtime = prev?.runtime;
+      }
+
+      let isolation: IsolationMode | undefined;
+      if (spec.isolation === null) {
+        isolation = undefined;
+      } else if (spec.isolation && VALID_ISOLATION.has(spec.isolation)) {
+        isolation = spec.isolation;
+      } else {
+        isolation = prev?.isolation;
+      }
+
+      let verify: string[] | undefined;
+      if (spec.verify === null) {
+        verify = undefined;
+      } else if (Array.isArray(spec.verify)) {
+        const cleaned = spec.verify
+          .filter((v): v is string => typeof v === "string")
+          .map((v) => v.trim())
+          .filter(Boolean);
+        verify = cleaned.length > 0 ? cleaned : undefined;
+      } else {
+        verify = prev?.verify ? [...prev.verify] : undefined;
+      }
+
+      let maxRepairTurns: number | undefined;
+      if (spec.maxRepairTurns === null) {
+        maxRepairTurns = undefined;
+      } else if (
+        typeof spec.maxRepairTurns === "number" &&
+        Number.isFinite(spec.maxRepairTurns) &&
+        spec.maxRepairTurns >= 0
+      ) {
+        maxRepairTurns = Math.floor(spec.maxRepairTurns);
+      } else {
+        maxRepairTurns = prev?.maxRepairTurns;
+      }
+
       target.roles[roleId] = {
         description,
         tier,
@@ -528,6 +650,10 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         keepIdleSeconds,
         allowGitCommit: spec.allowGitCommit ?? prev?.allowGitCommit ?? false,
         allowNestedDispatch: spec.allowNestedDispatch ?? prev?.allowNestedDispatch ?? false,
+        ...(runtime !== undefined ? { runtime } : {}),
+        ...(isolation !== undefined ? { isolation } : {}),
+        ...(verify !== undefined ? { verify } : {}),
+        ...(maxRepairTurns !== undefined ? { maxRepairTurns } : {}),
       };
     }
   }
@@ -582,6 +708,14 @@ function createBaseConfig(): HarnessConfig {
     },
     tiers: {},
     roles: cloneBuiltinRoles(),
+    vcs: {
+      mode: "auto",
+      perforce: {
+        changelistPolicy: "isolated",
+        warnMissingUnityMeta: true,
+        timeoutMs: 10000,
+      },
+    },
   };
 }
 

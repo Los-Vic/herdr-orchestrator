@@ -1,0 +1,534 @@
+import fs from "node:fs";
+import path from "node:path";
+import * as piSdk from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  type IsolationMode,
+  type ResolvedRoleModel,
+  type RoleSpec,
+  getAgentDir,
+} from "../config.ts";
+import { evaluateWorkerShellCommand } from "../guards.ts";
+import {
+  type CowOverlay,
+  decodeBufferToText,
+  isInsideWorkspace,
+  toPosixRelPath,
+} from "../isolation/cow-overlay.ts";
+import { SUBAGENT_REPORT_TOOL_NAME, type WorkerReportStatus } from "../report.ts";
+
+const ALL_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+type BuiltinToolName = (typeof ALL_BUILTIN_TOOL_NAMES)[number];
+
+export interface InprocWorkerProgress {
+  workerId: string;
+  role: string;
+  turn: number;
+  activity: string;
+}
+
+export interface InprocTurnResult {
+  report: string;
+  reportStatus: WorkerReportStatus;
+  deliveredVia: "herdr_report" | "assistant_text";
+  turns: number;
+}
+
+export interface InprocSessionHandle {
+  runTurn: (promptText: string, signal?: AbortSignal) => Promise<InprocTurnResult>;
+  dispose: () => void;
+}
+
+export interface CreateInprocSessionParams {
+  workerId: string;
+  roleId: string;
+  roleSpec: RoleSpec;
+  resolvedModel: ResolvedRoleModel;
+  cwd: string;
+  isolation: IsolationMode;
+  overlay?: CowOverlay;
+  promptAbs?: string;
+  ctx: piSdk.ExtensionContext;
+  onProgress?: (progress: InprocWorkerProgress) => void;
+}
+
+export type InprocSessionFactory = (
+  params: CreateInprocSessionParams,
+) => Promise<InprocSessionHandle>;
+
+export function canUseNativeInprocSdk(ctx?: Partial<piSdk.ExtensionContext>): boolean {
+  return (
+    typeof (piSdk as Record<string, unknown>).createAgentSession === "function" &&
+    Boolean(ctx && (ctx.modelRegistry || ctx.model))
+  );
+}
+
+export function resolveEffectiveBuiltinTools(roleSpec: RoleSpec): BuiltinToolName[] {
+  const defaultSet: BuiltinToolName[] = roleSpec.writable
+    ? ["read", "bash", "edit", "write", "grep", "find", "ls"]
+    : ["read", "bash", "grep", "find", "ls"];
+
+  const rawTools = roleSpec.tools?.map((t) => t.trim()).filter(Boolean);
+  if (!rawTools || rawTools.length === 0) {
+    return defaultSet;
+  }
+
+  const isModifierOnly = rawTools.every((t) => t.startsWith("+") || t.startsWith("-"));
+  let selected: Set<string>;
+
+  if (isModifierOnly) {
+    selected = new Set<string>(defaultSet);
+    for (const entry of rawTools) {
+      const name = entry.slice(1).trim();
+      if (entry.startsWith("+")) selected.add(name);
+      else if (entry.startsWith("-")) selected.delete(name);
+    }
+  } else {
+    selected = new Set<string>(rawTools);
+  }
+
+  if (!roleSpec.writable) {
+    selected.delete("edit");
+    selected.delete("write");
+  }
+
+  return ALL_BUILTIN_TOOL_NAMES.filter((name) => selected.has(name));
+}
+
+function summarizeToolActivity(toolName: string, args: unknown): string {
+  const obj = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  if ((toolName === "read" || toolName === "edit" || toolName === "write") && typeof obj.path === "string") {
+    return `${toolName} ${path.basename(obj.path)}`;
+  }
+  if (toolName === "grep" && typeof obj.pattern === "string") {
+    const pat = obj.pattern.length > 24 ? `${obj.pattern.slice(0, 24)}…` : obj.pattern;
+    return `grep /${pat}/`;
+  }
+  if (toolName === "find" && typeof obj.pattern === "string") {
+    return `find ${obj.pattern}`;
+  }
+  if (toolName === "bash" && typeof obj.command === "string") {
+    const firstLine = obj.command.trim().split(/\r?\n/)[0] ?? "";
+    const shortCmd = firstLine.length > 32 ? `${firstLine.slice(0, 32)}…` : firstLine;
+    return `$ ${shortCmd}`;
+  }
+  return toolName;
+}
+
+function globToRegExp(glob: string): RegExp {
+  const normalized = glob.replace(/\\/g, "/");
+  let re = "^";
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch === "*") {
+      if (normalized[i + 1] === "*") {
+        re += ".*";
+        i++;
+      } else {
+        re += "[^/]*";
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if ("+()^$.{}|[]\\".includes(ch)) {
+      re += `\\${ch}`;
+    } else {
+      re += ch;
+    }
+  }
+  re += "$";
+  return new RegExp(re, process.platform === "win32" ? "i" : "");
+}
+
+function wrapFindToolForOverlay(
+  baseFindDef: piSdk.ToolDefinition<any, any>,
+  cwd: string,
+  overlay: CowOverlay,
+): piSdk.ToolDefinition<any, any> {
+  return {
+    ...baseFindDef,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const baseRes = await baseFindDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      const addedEntries = overlay.getEntries().filter((e) => e.baseBuffer === null);
+      if (addedEntries.length === 0) return baseRes;
+
+      const searchRoot = params?.path ? path.resolve(cwd, String(params.path)) : cwd;
+      const rawPattern = String(params?.pattern ?? "*");
+      const hasGlobMeta = /[*?]/.test(rawPattern);
+      const matcher = hasGlobMeta ? globToRegExp(rawPattern) : null;
+
+      const extraRelPaths: string[] = [];
+      for (const entry of addedEntries) {
+        if (!isInsideWorkspace(searchRoot, entry.absPath)) continue;
+        const rel = toPosixRelPath(searchRoot, entry.absPath);
+        const baseName = path.basename(entry.absPath);
+        const matched = matcher
+          ? matcher.test(rel) || matcher.test(baseName)
+          : rel.toLowerCase().includes(rawPattern.toLowerCase());
+        if (matched) {
+          extraRelPaths.push(rel);
+        }
+      }
+      if (extraRelPaths.length === 0) return baseRes;
+
+      const firstBlock = baseRes.content?.[0];
+      const origText = firstBlock && firstBlock.type === "text" ? firstBlock.text : "";
+      const existingLines = new Set(
+        origText
+          .split(/\r?\n/)
+          .map((l: string) => l.trim())
+          .filter(Boolean),
+      );
+      const mergedAdd = extraRelPaths.filter((p) => !existingLines.has(p));
+      if (mergedAdd.length === 0) return baseRes;
+
+      const cleanedOrig = origText === "No files found matching pattern" ? "" : origText.trimEnd();
+      const nextText = [cleanedOrig, ...mergedAdd].filter(Boolean).join("\n");
+      return {
+        ...baseRes,
+        content: [{ type: "text" as const, text: nextText }],
+      };
+    },
+  };
+}
+
+function wrapGrepToolForOverlay(
+  baseGrepDef: piSdk.ToolDefinition<any, any>,
+  cwd: string,
+  overlay: CowOverlay,
+): piSdk.ToolDefinition<any, any> {
+  return {
+    ...baseGrepDef,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const baseRes = await baseGrepDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      if (overlay.size === 0) return baseRes;
+
+      const patternStr = String(params?.pattern ?? "");
+      if (!patternStr) return baseRes;
+
+      const flags = params?.ignoreCase ? "i" : "";
+      let regex: RegExp;
+      try {
+        const src = params?.literal
+          ? patternStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          : patternStr;
+        regex = new RegExp(src, flags);
+      } catch {
+        return baseRes;
+      }
+
+      const searchRoot = params?.path ? path.resolve(cwd, String(params.path)) : cwd;
+      const globMatcher =
+        typeof params?.glob === "string" && params.glob.trim()
+          ? globToRegExp(params.glob.trim())
+          : null;
+
+      const overlayRelSet = new Set<string>();
+      const overlayMatches: string[] = [];
+
+      for (const entry of overlay.getEntries()) {
+        if (!isInsideWorkspace(searchRoot, entry.absPath)) continue;
+        const relToCwd = entry.relPath;
+        if (globMatcher && !globMatcher.test(relToCwd) && !globMatcher.test(path.basename(relToCwd))) {
+          continue;
+        }
+        overlayRelSet.add(relToCwd);
+        overlayRelSet.add(relToCwd.replace(/\//g, "\\"));
+
+        const lines = decodeBufferToText(entry.currentBuffer).split("\n");
+        for (let idx = 0; idx < lines.length; idx++) {
+          if (regex.test(lines[idx])) {
+            overlayMatches.push(`${relToCwd}:${idx + 1}: ${lines[idx]}`);
+          }
+        }
+      }
+
+      if (overlayRelSet.size === 0) return baseRes;
+
+      const firstBlock = baseRes.content?.[0];
+      const origText = firstBlock && firstBlock.type === "text" ? firstBlock.text : "";
+      const keptOrigLines = origText
+        .split(/\r?\n/)
+        .filter((line: string) => {
+          if (!line.trim() || line === "No matches found") return false;
+          for (const rel of overlayRelSet) {
+            if (line.startsWith(`${rel}:`) || line.startsWith(`${rel}-`)) {
+              return false;
+            }
+          }
+          return true;
+        });
+
+      const combined = [...overlayMatches, ...keptOrigLines];
+      const finalText = combined.length > 0 ? combined.join("\n") : "No matches found";
+      return {
+        ...baseRes,
+        content: [{ type: "text" as const, text: finalText }],
+      };
+    },
+  };
+}
+
+export const createNativePiInprocSession: InprocSessionFactory = async (
+  params: CreateInprocSessionParams,
+): Promise<InprocSessionHandle> => {
+  const {
+    workerId,
+    roleId,
+    roleSpec,
+    resolvedModel,
+    cwd,
+    isolation,
+    overlay,
+    promptAbs,
+    ctx,
+    onProgress,
+  } = params;
+
+  const modelFromRegistry = ctx.modelRegistry?.find(
+    resolvedModel.provider,
+    resolvedModel.model,
+  );
+  const effectiveModel =
+    modelFromRegistry ??
+    (ctx.model &&
+    ctx.model.provider === resolvedModel.provider &&
+    ctx.model.id === resolvedModel.model
+      ? ctx.model
+      : undefined);
+
+  if (!effectiveModel) {
+    throw new Error(
+      `进程内子角色 "${roleId}" 无法启动：模型注册表中未找到 ${resolvedModel.provider}/${resolvedModel.model}。`,
+    );
+  }
+
+  let capturedReport: { summary: string; status: WorkerReportStatus } | null = null;
+  let totalTurns = 0;
+
+  const allowedBuiltins = new Set(resolveEffectiveBuiltinTools(roleSpec));
+  const ops = overlay?.createToolOperations();
+  const customTools: piSdk.ToolDefinition<any, any>[] = [];
+
+  if (allowedBuiltins.has("read")) {
+    customTools.push(
+      piSdk.createReadToolDefinition(cwd, ops ? { operations: ops.read } : undefined),
+    );
+  }
+  if (allowedBuiltins.has("bash")) {
+    customTools.push(piSdk.createBashToolDefinition(cwd));
+  }
+  if (allowedBuiltins.has("edit") && roleSpec.writable) {
+    customTools.push(
+      piSdk.createEditToolDefinition(cwd, ops ? { operations: ops.edit } : undefined),
+    );
+  }
+  if (allowedBuiltins.has("write") && roleSpec.writable) {
+    customTools.push(
+      piSdk.createWriteToolDefinition(cwd, ops ? { operations: ops.write } : undefined),
+    );
+  }
+  if (allowedBuiltins.has("grep")) {
+    const baseGrep = piSdk.createGrepToolDefinition(cwd);
+    customTools.push(overlay ? wrapGrepToolForOverlay(baseGrep, cwd, overlay) : baseGrep);
+  }
+  if (allowedBuiltins.has("find")) {
+    const baseFind = piSdk.createFindToolDefinition(cwd);
+    customTools.push(overlay ? wrapFindToolForOverlay(baseFind, cwd, overlay) : baseFind);
+  }
+  if (allowedBuiltins.has("ls")) {
+    customTools.push(
+      piSdk.createLsToolDefinition(cwd, ops ? { operations: ops.ls } : undefined),
+    );
+  }
+
+  customTools.push({
+    name: SUBAGENT_REPORT_TOOL_NAME,
+    label: "Herdr Report",
+    description:
+      "Submit your final or blocked report to the parent orchestrator and immediately end the current turn.",
+    promptSnippet: "Submit final or blocked report to parent orchestrator and end turn immediately",
+    promptGuidelines: [
+      "When your assigned task is complete or blocked, call `herdr_report` with `summary` and `status`.",
+      "Finish all required edits/checks first and never combine `herdr_report` with other tool calls in the same batch.",
+    ],
+    parameters: Type.Object({
+      summary: Type.String({
+        description:
+          "Concise, structured report for the parent session (paths, line ranges, findings, changes, or blocker details).",
+      }),
+      status: Type.Optional(
+        Type.String({
+          description: 'Completion status: "done" (default) or "blocked"',
+        }),
+      ),
+    }),
+    async execute(_toolCallId, reportParams: { summary: string; status?: string }) {
+      const summary = reportParams.summary?.trim() ?? "";
+      if (!summary) {
+        throw new Error("`summary` 不能为空，请提供精炼的任务结果或受阻说明。");
+      }
+      const status: WorkerReportStatus =
+        reportParams.status?.trim().toLowerCase() === "blocked" ? "blocked" : "done";
+      capturedReport = { summary, status };
+      return {
+        content: [{ type: "text" as const, text: `Report captured (${status}).` }],
+        details: { role: roleId, status, summary, deliveredVia: "inproc-memory" },
+        terminate: true,
+      };
+    },
+  });
+
+  const appendPrompts: string[] = [];
+  if (promptAbs && fs.existsSync(promptAbs)) {
+    appendPrompts.push(fs.readFileSync(promptAbs, "utf8"));
+  }
+  if (isolation === "overlay") {
+    appendPrompts.push(
+      "你当前运行在进程内写时复制隔离沙箱（CoW Overlay）中：请仅使用 `read`、`edit`、`write`、`grep`、`find`、`ls` 操作文件；" +
+        "不要调用 `p4` / `git` 变更命令，也不要在 `bash` 中运行重型全量编译，合并与版本控制检出将由父编排器统一原子完成。",
+    );
+  }
+
+  const agentDir = getAgentDir();
+  const settingsManager = piSdk.SettingsManager.inMemory({
+    packages: [],
+    extensions: [],
+    compaction: { enabled: true },
+    retry: { enabled: true, maxRetries: 2 },
+  });
+
+  const guardExtension: piSdk.ExtensionFactory = (subPi) => {
+    subPi.on("tool_call", async (event) => {
+      if ((event.toolName === "write" || event.toolName === "edit") && !roleSpec.writable) {
+        return {
+          block: true,
+          reason: `当前会话角色 "${roleId}" 为只读权限（writable: false），禁止调用 ${event.toolName} 修改文件。`,
+        };
+      }
+      if (event.toolName === "bash" || event.toolName === "powershell") {
+        const cmd =
+          event.input && typeof event.input === "object" && "command" in event.input
+            ? String((event.input as { command?: unknown }).command ?? "")
+            : "";
+        if (cmd) {
+          const verdict = evaluateWorkerShellCommand(cmd, {
+            roleId,
+            writable: roleSpec.writable,
+            isolation,
+            allowGitCommit: roleSpec.allowGitCommit,
+            allowNestedDispatch: roleSpec.allowNestedDispatch,
+          });
+          if (verdict) return verdict;
+        }
+      }
+      return undefined;
+    });
+  };
+
+  const resourceLoader = new piSdk.DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    appendSystemPrompt: appendPrompts.length > 0 ? appendPrompts : undefined,
+    extensionFactories: [guardExtension],
+  });
+  await resourceLoader.reload();
+
+  const { session } = await piSdk.createAgentSession({
+    cwd,
+    agentDir,
+    model: effectiveModel,
+    thinkingLevel: resolvedModel.thinking,
+    noTools: "builtin",
+    customTools,
+    resourceLoader,
+    sessionManager: piSdk.SessionManager.inMemory(cwd),
+    settingsManager,
+  });
+
+  let lastProgressAt = 0;
+  const unsubscribe = session.subscribe((event: any) => {
+    if (event.type === "turn_start") {
+      totalTurns += 1;
+    } else if (event.type === "tool_execution_start") {
+      const now = Date.now();
+      if (onProgress && (now - lastProgressAt >= 120 || event.toolName === SUBAGENT_REPORT_TOOL_NAME)) {
+        lastProgressAt = now;
+        onProgress({
+          workerId,
+          role: roleId,
+          turn: Math.max(1, totalTurns),
+          activity: summarizeToolActivity(event.toolName, event.args),
+        });
+      }
+    }
+  });
+
+  let disposed = false;
+
+  return {
+    async runTurn(promptText: string, signal?: AbortSignal): Promise<InprocTurnResult> {
+      if (disposed) {
+        throw new Error(`进程内会话 "${workerId}" 已销毁，无法继续执行。`);
+      }
+      capturedReport = null;
+
+      const onAbort = () => {
+        void session.abort();
+      };
+      if (signal?.aborted) {
+        throw new Error("aborted");
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        await session.prompt(promptText);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+
+      if (signal?.aborted) {
+        throw new Error("aborted");
+      }
+
+      const reportSnapshot = capturedReport as {
+        summary: string;
+        status: WorkerReportStatus;
+      } | null;
+      if (reportSnapshot) {
+        return {
+          report: reportSnapshot.summary,
+          reportStatus: reportSnapshot.status,
+          deliveredVia: "herdr_report",
+          turns: Math.max(1, totalTurns),
+        };
+      }
+
+      const fallbackText = session.getLastAssistantText()?.trim() || "(no output)";
+      return {
+        report: fallbackText,
+        reportStatus: "done",
+        deliveredVia: "assistant_text",
+        turns: Math.max(1, totalTurns),
+      };
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        unsubscribe();
+      } catch {
+        // ignore
+      }
+      try {
+        session.dispose();
+      } catch {
+        // ignore
+      }
+    },
+  };
+};

@@ -5,11 +5,14 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   type HarnessConfig,
+  type IsolationMode,
   type ResolvedRoleModel,
   type ThinkingLevel,
   VALID_THINKING,
+  type WorkerRuntimeMode,
   cloneBuiltinRoles,
   detectCurrentRole,
+  getOverlaysStorageDir,
   getReportsStorageDir,
   getTaskStorageDir,
   loadHarnessConfig,
@@ -33,6 +36,7 @@ import {
   readTerminalOutput,
   reapFinishedWorkers,
 } from "./herdr-cli.ts";
+import { listOverlayBundles } from "./isolation/bundle-store.ts";
 import {
   type WorkerReportStatus,
   cleanupWorkerReportSlot,
@@ -42,6 +46,16 @@ import {
   resolveCliToolsArg,
 } from "./report.ts";
 import { registerRolesCommand } from "./roles-command.ts";
+import {
+  type InprocSessionFactory,
+  canUseNativeInprocSdk,
+} from "./runtime/inproc-runner.ts";
+import {
+  type V2WorkerNodeInput,
+  applySavedOverlayBundle,
+  executeV2Dispatch,
+} from "./scheduler/v2-dispatcher.ts";
+import type { VcsExecFn } from "./vcs/types.ts";
 
 const TERMINAL_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 
@@ -51,6 +65,12 @@ export const DEFAULT_DEFERRED_REAP_DELAYS_MS: readonly number[] = [
 
 export interface HerdrOrchestratorOptions {
   deferredReapDelaysMs?: readonly number[];
+  inprocSessionFactory?: InprocSessionFactory;
+  vcsExec?: VcsExecFn;
+  verifyShellExec?: (
+    command: string,
+    signal?: AbortSignal,
+  ) => Promise<{ code: number; stdout: string; stderr: string }>;
 }
 
 interface FooterStatusTracker {
@@ -798,6 +818,46 @@ export default function herdrOrchestrator(
           description: "Reuse an existing idle terminal of the same name and matching model if available (default: true)",
         }),
       ),
+      continueSession: Type.Optional(
+        Type.Boolean({
+          description:
+            "When reusing an idle PTY terminal, keep prior conversation context if true, or send `/new` first if false",
+        }),
+      ),
+      runtime: Type.Optional(
+        Type.String({
+          description:
+            'Execution runtime override: "auto" (default), "inproc" (fast in-process Pi SDK session), or "pty" (Herdr split pane)',
+        }),
+      ),
+      isolation: Type.Optional(
+        Type.String({
+          description:
+            'Workspace write isolation mode: "overlay" (Copy-on-Write memory overlay + 3-way merge & batch P4/VCS commit) or "none"',
+        }),
+      ),
+      changelist: Type.Optional(
+        Type.String({
+          description:
+            'Perforce target Pending Changelist: existing CL number (e.g. "71252"), "new" to create an isolated [herdr] CL, or "default"',
+        }),
+      ),
+      verify: Type.Optional(
+        Type.Array(Type.String(), {
+          description:
+            "Post-merge verification shell commands run once in the workspace with automatic hot-repair retry on failure",
+        }),
+      ),
+      maxRepairTurns: Type.Optional(
+        Type.Number({
+          description: "Maximum automatic repair turns when `verify` fails (default: 2)",
+        }),
+      ),
+      maxConcurrency: Type.Optional(
+        Type.Number({
+          description: "Maximum concurrent in-process worker sessions in batch/DAG mode (default: 4)",
+        }),
+      ),
       focus: Type.Optional(
         Type.Boolean({
           description: "Move keyboard focus to the sub-agent pane after dispatch (default: false)",
@@ -806,7 +866,7 @@ export default function herdrOrchestrator(
       wait: Type.Optional(
         Type.Boolean({
           description:
-            "Wait synchronously for sub-agent(s) to report or finish before returning (default: false in single-worker mode, true in `workers` batch mode)",
+            "Wait synchronously for sub-agent(s) to report or finish before returning (default: false in single-worker PTY mode, true in batch/DAG/inproc mode)",
         }),
       ),
       waitTimeout: Type.Optional(
@@ -824,16 +884,21 @@ export default function herdrOrchestrator(
       workers: Type.Optional(
         Type.Array(
           Type.Object({
+            id: Type.Optional(
+              Type.String({
+                description: "Optional unique node ID for DAG dependencies and `{{id.report}}` interpolation",
+              }),
+            ),
             role: Type.String({
               description:
                 "Role ID (built-in presets: scout, implementer, reviewer; or custom roles via /roles / harness.json)",
             }),
             task: Type.String({
-              description: "Task specification for this sub-agent",
+              description: "Task specification for this sub-agent (supports `{{upstreamId.report}}` templates)",
             }),
             name: Type.Optional(
               Type.String({
-                description: "Optional custom terminal name (auto-numbered when omitted in multi-worker batches for non-singleton roles)",
+                description: "Optional custom terminal/worker name",
               }),
             ),
             title: Type.Optional(
@@ -847,10 +912,61 @@ export default function herdrOrchestrator(
                 description: "Reuse an existing idle terminal of the same name and matching model if available (default: true)",
               }),
             ),
+            continueSession: Type.Optional(
+              Type.Boolean({
+                description: "Keep prior conversation context when reusing an idle PTY terminal",
+              }),
+            ),
+            runtime: Type.Optional(
+              Type.String({
+                description: 'Runtime override for this worker: "auto" | "inproc" | "pty"',
+              }),
+            ),
+            isolation: Type.Optional(
+              Type.String({
+                description: 'Write isolation override for this worker: "overlay" | "none"',
+              }),
+            ),
+            dependsOn: Type.Optional(
+              Type.Array(Type.String(), {
+                description: "Upstream worker `id`s that must complete before this worker starts",
+              }),
+            ),
+            verify: Type.Optional(
+              Type.Array(Type.String(), {
+                description: "Verification commands associated with this worker wave",
+              }),
+            ),
           }),
           {
             description:
-              "Batch parallel dispatch specifications; mutually exclusive with top-level `role` / `task`",
+              "Batch parallel or DAG dispatch specifications; mutually exclusive with top-level `role` / `task`",
+          },
+        ),
+      ),
+      nodes: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.Optional(
+              Type.String({
+                description: "Unique node ID for DAG dependencies and `{{id.report}}` interpolation",
+              }),
+            ),
+            role: Type.String({
+              description: "Role ID (scout, implementer, reviewer, or custom role)",
+            }),
+            task: Type.String({
+              description: "Task specification (supports `{{upstreamId.report}}` templates)",
+            }),
+            name: Type.Optional(Type.String()),
+            title: Type.Optional(Type.String()),
+            runtime: Type.Optional(Type.String()),
+            isolation: Type.Optional(Type.String()),
+            dependsOn: Type.Optional(Type.Array(Type.String())),
+            verify: Type.Optional(Type.Array(Type.String())),
+          }),
+          {
+            description: "Alias of `workers` for declarative multi-stage DAG pipelines",
           },
         ),
       ),
@@ -863,19 +979,45 @@ export default function herdrOrchestrator(
         name?: string;
         title?: string;
         wait?: boolean;
-        workers?: Array<{ role?: string; task?: string; name?: string; title?: string }>;
+        changelist?: string | number;
+        workers?: Array<{
+          id?: string;
+          role?: string;
+          task?: string;
+          name?: string;
+          title?: string;
+          dependsOn?: string[];
+        }>;
+        nodes?: Array<{
+          id?: string;
+          role?: string;
+          task?: string;
+          name?: string;
+          title?: string;
+          dependsOn?: string[];
+        }>;
       };
-      if (Array.isArray(raw.workers) && raw.workers.length > 0) {
-        const rolesSummary = raw.workers.map((w) => w.title || w.name || w.role || "worker").join(", ");
-        const header = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", `batch(${raw.workers.length})`)} ${theme.fg("muted", `[${rolesSummary}]`)}`;
-        const items = raw.workers
-          .slice(0, 4)
-          .map(
-            (w, idx) =>
-              `  ${theme.fg("dim", `${idx + 1}.`)} ${theme.fg("text", w.title || w.name || w.role || "worker")}: ${theme.fg("muted", previewTaskFirstLine(w.task, 64))}`,
-          );
-        if (raw.workers.length > 4) {
-          items.push(theme.fg("dim", `  … +${raw.workers.length - 4} more`));
+      const list = Array.isArray(raw.nodes) && raw.nodes.length > 0 ? raw.nodes : raw.workers;
+      const clTag =
+        raw.changelist !== undefined ? ` ${theme.fg("dim", `[CL:${raw.changelist}]`)}` : "";
+
+      if (Array.isArray(list) && list.length > 0) {
+        const isDag = list.some((w) => Array.isArray(w.dependsOn) && w.dependsOn.length > 0);
+        const kindTag = isDag ? `dag(${list.length})` : `batch(${list.length})`;
+        const rolesSummary = list
+          .map((w) => w.title || w.id || w.name || w.role || "worker")
+          .join(", ");
+        const header = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", kindTag)}${clTag} ${theme.fg("muted", `[${rolesSummary}]`)}`;
+        const items = list.slice(0, 4).map((w, idx) => {
+          const label = w.title || w.id || w.name || w.role || "worker";
+          const deps =
+            Array.isArray(w.dependsOn) && w.dependsOn.length > 0
+              ? ` ←(${w.dependsOn.join(",")})`
+              : "";
+          return `  ${theme.fg("dim", `${idx + 1}.`)} ${theme.fg("text", `${label}${deps}`)}: ${theme.fg("muted", previewTaskFirstLine(w.task, 64))}`;
+        });
+        if (list.length > 4) {
+          items.push(theme.fg("dim", `  … +${list.length - 4} more`));
         }
         return new Text([header, ...items].join("\n"), 0, 0);
       }
@@ -885,7 +1027,7 @@ export default function herdrOrchestrator(
       const titleTag = sanitizeTaskTitle(raw.title);
       const preview = previewTaskFirstLine(raw.task, 72);
       const tail = titleTag ? `${titleTag}${preview ? ` · ${preview}` : ""}` : preview;
-      const line = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", roleLabel)} ${theme.fg("dim", `[${modeTag}]`)}${tail ? ` ${theme.fg("muted", tail)}` : ""}`;
+      const line = `${theme.fg("toolTitle", theme.bold("herdr_dispatch "))}${theme.fg("accent", roleLabel)} ${theme.fg("dim", `[${modeTag}]`)}${clTag}${tail ? ` ${theme.fg("muted", tail)}` : ""}`;
       return new Text(line, 0, 0);
     },
 
@@ -907,6 +1049,15 @@ export default function herdrOrchestrator(
         : [details];
 
       const lines: string[] = [];
+      const topCl = typeof details.changelist === "string" ? details.changelist : undefined;
+      const topBundle = typeof details.bundleId === "string" ? details.bundleId : undefined;
+      if (topCl || topBundle) {
+        const headerBadges: string[] = [];
+        if (topCl) headerBadges.push(theme.fg("accent", `P4 CL #${topCl}`));
+        if (topBundle) headerBadges.push(theme.fg("dim", `bundle:${topBundle}`));
+        lines.push(headerBadges.join(" · "));
+      }
+
       for (const w of rawWorkers) {
         const st = typeof w.status === "string" ? w.status : "completed";
         const repSt = typeof w.reportStatus === "string" ? w.reportStatus : undefined;
@@ -915,11 +1066,15 @@ export default function herdrOrchestrator(
             ? theme.fg("warning", "⏱ timeout")
             : st === "aborted"
               ? theme.fg("warning", "⊘ aborted")
-              : st === "dispatched"
-                ? theme.fg("accent", "→ dispatched")
-                : repSt === "blocked"
-                  ? theme.fg("warning", "! blocked")
-                  : theme.fg("success", "✓ done");
+              : st === "skipped"
+                ? theme.fg("dim", "↷ skipped")
+                : st === "failed"
+                  ? theme.fg("error", "✗ failed")
+                  : st === "dispatched"
+                    ? theme.fg("accent", "→ dispatched")
+                    : repSt === "blocked"
+                      ? theme.fg("warning", "! blocked")
+                      : theme.fg("success", "✓ done");
 
         const term = typeof w.terminal === "string" ? w.terminal : "worker";
         const addr = typeof w.address === "string" ? w.address : "";
@@ -936,9 +1091,13 @@ export default function herdrOrchestrator(
         const bodyText =
           typeof w.report === "string" && w.report.trim()
             ? w.report.trim()
-            : typeof w.tailOutput === "string" && w.tailOutput.trim()
-              ? w.tailOutput.trim()
-              : "";
+            : typeof w.skipReason === "string" && w.skipReason.trim()
+              ? w.skipReason.trim()
+              : typeof w.error === "string" && w.error.trim()
+                ? w.error.trim()
+                : typeof w.tailOutput === "string" && w.tailOutput.trim()
+                  ? w.tailOutput.trim()
+                  : "";
 
         if (bodyText) {
           const bodyLines = bodyText.split(/\r?\n/);
@@ -956,40 +1115,56 @@ export default function herdrOrchestrator(
         }
       }
 
+      if (typeof details.flushError === "string" && details.flushError.trim()) {
+        lines.push(theme.fg("error", `✗ ${details.flushError.trim()}`));
+      }
+      if (Array.isArray(details.warnings)) {
+        for (const warn of details.warnings) {
+          if (typeof warn === "string" && warn.trim()) {
+            lines.push(theme.fg("warning", `⚠ ${warn.trim()}`));
+          }
+        }
+      }
+
       return new Text(lines.join("\n"), 0, 0);
     },
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const parentAddress = process.env.HC_TERMINAL_ID;
-      if (!parentAddress) {
-        throw new Error(
-          "当前会话未运行在 herdr-core (缺少 $HC_TERMINAL_ID)，无法调用 herdr_dispatch。",
-        );
-      }
-
       const hasWorkers = params.workers !== undefined;
+      const hasNodes = params.nodes !== undefined;
       const hasSingle = params.role !== undefined || params.task !== undefined;
-      if (hasWorkers && hasSingle) {
-        throw new Error("不能同时传入 `workers` 数组与顶层 `role`/`task`，请二选一。");
+
+      if (hasWorkers && hasNodes) {
+        throw new Error("不能同时传入 `workers` 与 `nodes`，请二选一。");
+      }
+      if ((hasWorkers || hasNodes) && hasSingle) {
+        throw new Error("不能同时传入 `workers`/`nodes` 数组与顶层 `role`/`task`，请二选一。");
       }
 
       type RawWorkerInput = {
+        id?: string;
         role: string;
         task: string;
         name?: string;
         title?: string;
         reuse?: boolean;
+        continueSession?: boolean;
+        runtime?: string;
+        isolation?: string;
+        dependsOn?: string[];
+        verify?: string[];
       };
 
+      const batchInput = hasNodes ? params.nodes : params.workers;
       let rawItems: RawWorkerInput[];
-      if (hasWorkers) {
-        if (!Array.isArray(params.workers) || params.workers.length === 0) {
-          throw new Error("`workers` 必须为非空数组。");
+      if (hasWorkers || hasNodes) {
+        if (!Array.isArray(batchInput) || batchInput.length === 0) {
+          throw new Error("`workers` / `nodes` 必须为非空数组。");
         }
-        rawItems = params.workers;
+        rawItems = batchInput;
       } else {
         if (!params.role || !params.task) {
-          throw new Error("请提供顶层 `role` 与 `task`，或提供非空 `workers` 数组。");
+          throw new Error("请提供顶层 `role` 与 `task`，或提供非空 `workers` / `nodes` 数组。");
         }
         rawItems = [
           {
@@ -998,26 +1173,130 @@ export default function herdrOrchestrator(
             name: params.name,
             title: params.title,
             reuse: params.reuse,
+            continueSession: params.continueSession,
+            runtime: params.runtime,
+            isolation: params.isolation,
           },
         ];
       }
 
-      const isBatchMode = hasWorkers;
-      const shouldWait = isBatchMode ? (params.wait ?? true) : (params.wait ?? false);
-      const killOnTimeout = params.killOnTimeout ?? false;
       const config = loadHarnessConfig(ctx.cwd);
-      const reportsDir = getReportsStorageDir(ctx.cwd, config);
-      const focusChild = params.focus ?? false;
-
       const parentThinking =
         (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined) ??
         ctx.thinkingLevel;
+
+      const inprocAvailable = Boolean(
+        options?.inprocSessionFactory || canUseNativeInprocSdk(ctx),
+      );
+      const hasExplicitDagOrVerify =
+        hasNodes ||
+        params.changelist !== undefined ||
+        (Array.isArray(params.verify) && params.verify.length > 0) ||
+        params.isolation === "overlay" ||
+        rawItems.some(
+          (item) =>
+            Boolean(item.id) ||
+            (Array.isArray(item.dependsOn) && item.dependsOn.length > 0) ||
+            (Array.isArray(item.verify) && item.verify.length > 0) ||
+            item.isolation === "overlay" ||
+            /\{\{\s*[A-Za-z0-9_-]+(?:\.report)?\s*\}\}/.test(item.task),
+        );
+
+      const isBatchMode = hasWorkers || hasNodes;
+      const forceSyncForV2 =
+        hasExplicitDagOrVerify ||
+        params.runtime === "inproc" ||
+        rawItems.some((item) => item.runtime === "inproc");
+      const shouldWait =
+        isBatchMode || forceSyncForV2 ? (params.wait ?? true) : (params.wait ?? false);
+
+      // Decide whether this call executes via the v2 in-process DAG/CoW engine
+      const itemRuntimes: WorkerRuntimeMode[] = rawItems.map((item) => {
+        const r = (item.runtime ?? params.runtime ?? config.roles[item.role]?.runtime ?? "auto")
+          .trim()
+          .toLowerCase();
+        return r === "inproc" || r === "pty" ? r : "auto";
+      });
+
+      const anyExplicitInproc = itemRuntimes.includes("inproc");
+      const anyExplicitPty = itemRuntimes.includes("pty");
+
+      if ((anyExplicitInproc || hasExplicitDagOrVerify) && !inprocAvailable) {
+        throw new Error(
+          "当前运行环境未启用进程内 Pi SDK（缺少 modelRegistry 或 createAgentSession），无法执行 `inproc` / `overlay` / `DAG` 模式。",
+        );
+      }
+
+      const useV2InprocEngine =
+        inprocAvailable &&
+        !anyExplicitPty &&
+        (hasExplicitDagOrVerify || anyExplicitInproc || shouldWait);
+
+      if (useV2InprocEngine) {
+        const defaultTimeout = Math.max(
+          config.layout.defaultWaitTimeout,
+          ...rawItems.map((it) => config.roles[it.role]?.waitTimeout ?? 0),
+        );
+        const rawWaitTimeout =
+          typeof params.waitTimeout === "number" && Number.isFinite(params.waitTimeout)
+            ? params.waitTimeout
+            : defaultTimeout;
+        const waitTimeoutSec = Math.max(10, Math.floor(rawWaitTimeout));
+
+        const v2Nodes: V2WorkerNodeInput[] = rawItems.map((item) => {
+          const isoRaw = (item.isolation ?? params.isolation)?.trim().toLowerCase();
+          const isolation: IsolationMode | undefined =
+            isoRaw === "overlay" || isoRaw === "none" ? isoRaw : undefined;
+          return {
+            id: item.id,
+            role: item.role,
+            task: item.task,
+            name: item.name,
+            title: sanitizeTaskTitle(item.title),
+            isolation,
+            dependsOn: item.dependsOn,
+            verify: item.verify,
+          };
+        });
+
+        return await executeV2Dispatch({
+          pi,
+          ctx,
+          config,
+          parentThinking,
+          nodes: v2Nodes,
+          isSingleMode: !isBatchMode,
+          batchTitle: sanitizeTaskTitle(params.title),
+          changelist: params.changelist,
+          batchVerify: params.verify,
+          maxRepairTurns: params.maxRepairTurns,
+          maxConcurrency: params.maxConcurrency,
+          waitTimeoutSec,
+          signal,
+          onUpdate,
+          inprocSessionFactory: options?.inprocSessionFactory,
+          vcsExec: options?.vcsExec,
+          verifyShellExec: options?.verifyShellExec,
+        });
+      }
+
+      const parentAddress = process.env.HC_TERMINAL_ID;
+      if (!parentAddress) {
+        throw new Error(
+          "当前会话未运行在 herdr-core (缺少 $HC_TERMINAL_ID)，无法调用 PTY 模式的 herdr_dispatch。",
+        );
+      }
+
+      const killOnTimeout = params.killOnTimeout ?? false;
+      const reportsDir = getReportsStorageDir(ctx.cwd, config);
+      const focusChild = params.focus ?? false;
 
       type PreparedItem = {
         role: string;
         task: string;
         title?: string;
         reuse: boolean;
+        continueSession?: boolean;
         roleSpec: HarnessConfig["roles"][string];
         resolved: ResolvedRoleModel;
         expectedModel: string;
@@ -1172,6 +1451,7 @@ export default function herdrOrchestrator(
           task: item.task,
           title: taskTitle,
           reuse: itemReuse,
+          continueSession: item.continueSession,
           roleSpec,
           resolved,
           expectedModel,
@@ -1356,6 +1636,13 @@ export default function herdrOrchestrator(
               } catch {
                 // Non-fatal label update failure on reused terminal
               }
+            }
+            if (item.continueSession === false) {
+              await pi.exec("hc", ["send", existing.address, "--", "/new"], {
+                cwd: ctx.cwd,
+                timeout: 10000,
+                signal,
+              });
             }
             const sendRes = await pi.exec("hc", ["send", existing.address, "--", messageToSend], {
               cwd: ctx.cwd,
@@ -1882,6 +2169,14 @@ export default function herdrOrchestrator(
         const checkOtherPendingFinished = async (skipAddr?: string) => {
           const candidates = Array.from(pending.values()).filter((w) => w.childAddress !== skipAddr);
           for (const w of candidates) {
+            const reportFast = readWorkerReport(reportsDir, w.childAddress, w.dispatchedAt);
+            if (reportFast) {
+              await settleWorkerFromStatus(w, {
+                reason: "herdr_report_slot",
+                observedWhileWaiting: true,
+              });
+              continue;
+            }
             const detail = await getTerminal(pi, w.childAddress, 2000);
             if (isWorkerFinished(detail, w.initialTurn)) {
               await settleWorkerFromStatus(w, {
@@ -1892,7 +2187,42 @@ export default function herdrOrchestrator(
           }
         };
 
-        while (pending.size > 0) {
+        // Out-of-order inline report slot watcher: immediately settles non-head workers
+        // as soon as they write their `.json` report file, eliminating head-of-line delay.
+        let reportWatcher: fs.FSWatcher | null = null;
+        if (pending.size > 1 && fs.existsSync(reportsDir)) {
+          try {
+            reportWatcher = fs.watch(reportsDir, () => {
+              let settledAny = false;
+              for (const w of Array.from(pending.values())) {
+                const payload = readWorkerReport(reportsDir, w.childAddress, w.dispatchedAt);
+                if (payload) {
+                  w.status = "completed";
+                  w.report = payload.summary;
+                  w.reportStatus = payload.status;
+                  w.reportDeliveredVia = "herdr_report";
+                  w.reportDeliveredViaHcSend = false;
+                  w.waitResult = {
+                    reason: "herdr_report_slot",
+                    message: payload.summary,
+                    reportStatus: payload.status,
+                  };
+                  pending.delete(w.childAddress);
+                  settledAny = true;
+                }
+              }
+              if (settledAny && dispatched.length > 1) {
+                emitWaitProgress();
+              }
+            });
+            reportWatcher.unref?.();
+          } catch {
+            reportWatcher = null;
+          }
+        }
+
+        try {
+          while (pending.size > 0) {
           if (signal?.aborted) {
             for (const w of pending.values()) {
               w.status = "aborted";
@@ -2002,15 +2332,24 @@ export default function herdrOrchestrator(
             emitWaitProgress();
           }
 
-          if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
-            const detail = await getTerminal(pi, targetAddr, 2000);
-            if (isWorkerFinished(detail, targetWorker.initialTurn)) {
-              await settleWorkerFromStatus(targetWorker, waitResult);
-              if (dispatched.length > 1 && pending.size > 0) {
-                emitWaitProgress();
+            if (pending.size === pendingBefore && Date.now() - iterStart < 50 && pending.size > 0) {
+              const detail = await getTerminal(pi, targetAddr, 2000);
+              if (isWorkerFinished(detail, targetWorker.initialTurn)) {
+                await settleWorkerFromStatus(targetWorker, waitResult);
+                if (dispatched.length > 1 && pending.size > 0) {
+                  emitWaitProgress();
+                }
+              } else {
+                await sleep(200);
               }
-            } else {
-              await sleep(200);
+            }
+          }
+        } finally {
+          if (reportWatcher) {
+            try {
+              reportWatcher.close();
+            } catch {
+              // ignore
             }
           }
         }
@@ -2058,19 +2397,90 @@ export default function herdrOrchestrator(
     },
   });
 
-  // /workers [status | clean [all] | kill <name|all>]
+  // /workers [status | clean [all] | kill <name|all> | bundles | apply [bundleId] [changelist]]
   pi.registerCommand("workers", {
-    description: "管理 Herdr 子分屏终端：/workers [status | clean [all] | kill <name|all>]",
+    description:
+      "管理子终端与隔离恢复包：/workers [status | clean [all] | kill <name|all> | bundles | apply [bundleId] [cl]]",
     handler: async (rawArgs, ctx) => {
-      const parentAddress = process.env.HC_TERMINAL_ID;
-      if (!parentAddress) {
-        ctx.ui.notify("/workers: 当前会话不在 herdr-core 终端内。", "warning");
+      const parts = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
+      const action = (parts[0] ?? "status").toLowerCase();
+      const targetArg = parts[1];
+
+      if (action === "bundles") {
+        const cfg = loadHarnessConfig(ctx.cwd);
+        const overlaysDir = getOverlaysStorageDir(ctx.cwd, cfg);
+        const bundles = listOverlayBundles(overlaysDir);
+        if (bundles.length === 0) {
+          ctx.ui.notify("当前工作区没有保存的 CoW Overlay 恢复包。", "info");
+          return;
+        }
+        const lines = bundles.slice(0, 15).map((b) => {
+          const clPart = b.changelist ? ` CL#${b.changelist}` : "";
+          const titlePart = b.title ? ` "${b.title}"` : "";
+          const errPart = b.lastError ? ` — ${b.lastError}` : "";
+          return `${b.bundleId} [${b.status}${clPart}] files=${b.files.length}${titlePart}${errPart}`;
+        });
+        ctx.ui.notify(`Overlay 恢复包列表 (${bundles.length}):\n${lines.join("\n")}`, "info");
         return;
       }
 
-      const parts = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
-      const action = (parts[0] ?? "status").toLowerCase();
-      const targetArg = parts[1]?.toLowerCase();
+      if (action === "apply") {
+        const cfg = loadHarnessConfig(ctx.cwd);
+        const overlaysDir = getOverlaysStorageDir(ctx.cwd, cfg);
+        let bundleId = targetArg?.trim();
+        if (!bundleId) {
+          const latestPending = listOverlayBundles(overlaysDir).find(
+            (b) => b.status === "pending",
+          );
+          if (!latestPending) {
+            ctx.ui.notify(
+              "没有待应用的 pending 恢复包（可通过 /workers bundles 查看并指定 bundleId）。",
+              "info",
+            );
+            return;
+          }
+          bundleId = latestPending.bundleId;
+        }
+        const clOverride = parts[2]?.trim();
+        const res = await applySavedOverlayBundle({
+          pi,
+          cwd: ctx.cwd,
+          config: cfg,
+          bundleId,
+          changelistOverride: clOverride,
+          vcsExec: options?.vcsExec,
+        });
+        if (!res.ok) {
+          ctx.ui.notify(
+            `恢复包 ${res.bundleId} 落盘失败：${res.errorMessage ?? "未知错误"}`,
+            "error",
+          );
+          return;
+        }
+        const clMsg = res.vcsResult?.changelist ? ` (P4 CL #${res.vcsResult.changelist})` : "";
+        const totalChanged =
+          (res.vcsResult?.modifiedFiles.length ?? 0) + (res.vcsResult?.addedFiles.length ?? 0);
+        const warnSuffix =
+          res.vcsResult && res.vcsResult.warnings.length > 0
+            ? `\n提示: ${res.vcsResult.warnings.join(" | ")}`
+            : "";
+        ctx.ui.notify(
+          `已成功应用恢复包 ${res.bundleId}${clMsg}，共写入 ${totalChanged} 个文件。${warnSuffix}`,
+          "info",
+        );
+        return;
+      }
+
+      const parentAddress = process.env.HC_TERMINAL_ID;
+      if (!parentAddress) {
+        ctx.ui.notify(
+          "/workers: 当前会话不在 herdr-core 终端内（仍可使用 /workers bundles 与 /workers apply）。",
+          "warning",
+        );
+        return;
+      }
+
+      const lowerTargetArg = targetArg?.toLowerCase();
 
       const children = await listChildTerminals(pi, parentAddress, true);
       const tabCtx = await getTabPaneContext(pi, parentAddress);
@@ -2091,7 +2501,7 @@ export default function herdrOrchestrator(
       }
 
       if (action === "clean") {
-        const includeWritable = targetArg === "all";
+        const includeWritable = lowerTargetArg === "all";
         const candidates = children.filter((c) => {
           if (c.state !== "live") return true;
           if (c.agentStatus === "working") return false;
@@ -2145,17 +2555,17 @@ export default function herdrOrchestrator(
       }
 
       if (action === "kill") {
-        if (!targetArg) {
+        if (!lowerTargetArg) {
           ctx.ui.notify("用法: /workers kill <name|address|all>", "warning");
           return;
         }
         const targets =
-          targetArg === "all"
+          lowerTargetArg === "all"
             ? children
-            : children.filter((c) => c.name === targetArg || c.address === targetArg);
+            : children.filter((c) => c.name === lowerTargetArg || c.address === lowerTargetArg);
 
         if (targets.length === 0) {
-          ctx.ui.notify(`未找到匹配 "${targetArg}" 的子终端。`, "warning");
+          ctx.ui.notify(`未找到匹配 "${lowerTargetArg}" 的子终端。`, "warning");
           return;
         }
 
@@ -2187,7 +2597,10 @@ export default function herdrOrchestrator(
         return;
       }
 
-      ctx.ui.notify("未知子命令。用法: /workers [status | clean [all] | kill <name|all>]", "warning");
+      ctx.ui.notify(
+        "未知子命令。用法: /workers [status | clean [all] | kill <name|all> | bundles | apply [bundleId] [cl]]",
+        "warning",
+      );
     },
   });
 

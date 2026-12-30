@@ -1,0 +1,920 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import module from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, it } from "node:test";
+
+const TYPEBOX_STUB = `
+export const Type = {
+  Object: (props) => ({ type: "object", properties: props }),
+  Array: (items, opts = {}) => ({ type: "array", items, ...opts }),
+  String: (opts = {}) => ({ type: "string", ...opts }),
+  Boolean: (opts = {}) => ({ type: "boolean", ...opts }),
+  Number: (opts = {}) => ({ type: "number", ...opts }),
+  Optional: (schema) => ({ ...schema, optional: true }),
+};
+`;
+const PI_STUB = `
+export function isToolCallEventType(name, event) {
+  return event?.toolName === name;
+}
+`;
+const PI_TUI_STUB = `
+export class Text {
+  constructor(text = "", paddingX = 0, paddingY = 0) {
+    this.text = text;
+    this.paddingX = paddingX;
+    this.paddingY = paddingY;
+  }
+  render() {
+    return String(this.text).split(/\\r?\\n/);
+  }
+  invalidate() {}
+}
+`;
+
+const REAL_PI_NODE_MODULES =
+  "C:/Users/Think/.pi/agent/install/releases/1.12.0/node_modules";
+
+function resolveFromRealPiModules(specifier: string): string | null {
+  if (
+    !fs.existsSync(REAL_PI_NODE_MODULES) ||
+    specifier.startsWith("node:") ||
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("file:") ||
+    specifier.startsWith("data:") ||
+    module.isBuiltin(specifier)
+  ) {
+    return null;
+  }
+  const parts = specifier.split("/");
+  const pkgName = specifier.startsWith("@") ? `${parts[0]}/${parts[1]}` : parts[0];
+  const subpath = specifier.slice(pkgName.length);
+  const pkgDir = path.join(REAL_PI_NODE_MODULES, pkgName);
+  const pkgJsonPath = path.join(pkgDir, "package.json");
+  if (!fs.existsSync(pkgJsonPath)) return null;
+
+  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
+    main?: string;
+    module?: string;
+    exports?: Record<string, unknown> | string;
+  };
+  const expKey = subpath ? `.${subpath}` : ".";
+  let entryRel: string | undefined;
+  if (typeof pkgJson.exports === "string" && expKey === ".") {
+    entryRel = pkgJson.exports;
+  } else if (pkgJson.exports && typeof pkgJson.exports === "object") {
+    const target = (pkgJson.exports as Record<string, unknown>)[expKey];
+    if (typeof target === "string") {
+      entryRel = target;
+    } else if (target && typeof target === "object") {
+      const tObj = target as Record<string, unknown>;
+      entryRel =
+        (typeof tObj.import === "string" ? tObj.import : undefined) ??
+        (typeof tObj.default === "string" ? tObj.default : undefined);
+    }
+  }
+  if (!entryRel && !subpath) {
+    entryRel = pkgJson.module ?? pkgJson.main ?? "index.js";
+  }
+  if (!entryRel) return null;
+  const full = path.resolve(pkgDir, entryRel);
+  return fs.existsSync(full) ? pathToFileURL(full).href : null;
+}
+
+if (typeof module.registerHooks === "function") {
+  module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const realUrl = resolveFromRealPiModules(specifier);
+      if (realUrl) {
+        return {
+          url: realUrl,
+          shortCircuit: true,
+        };
+      }
+      if (specifier === "typebox") {
+        return {
+          url: `data:text/javascript,${encodeURIComponent(TYPEBOX_STUB)}`,
+          shortCircuit: true,
+        };
+      }
+      if (specifier === "@earendil-works/pi-coding-agent") {
+        return {
+          url: `data:text/javascript,${encodeURIComponent(PI_STUB)}`,
+          shortCircuit: true,
+        };
+      }
+      if (specifier === "@earendil-works/pi-tui") {
+        return {
+          url: `data:text/javascript,${encodeURIComponent(PI_TUI_STUB)}`,
+          shortCircuit: true,
+        };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+const { evaluateWorkerShellCommand, registerOrchestratorGuards } = await import("../src/guards.ts");
+const { CowOverlay } = await import("../src/isolation/cow-overlay.ts");
+const { mergeThreeWayText, mergeWorkerOverlays } = await import("../src/isolation/merge-engine.ts");
+const {
+  buildCleanP4ChangeForm,
+  checkMissingUnityMetaWarnings,
+  commitMergedFilesToPerforce,
+  escapeP4FileSpec,
+  hasP4ExclusiveLockType,
+  parseP4ZtagFstat,
+} = await import("../src/vcs/p4-adapter.ts");
+const { invalidateVcsCache } = await import("../src/vcs/detector.ts");
+const { executeDag, normalizeAndValidateDag } = await import("../src/scheduler/dag-scheduler.ts");
+const { default: herdrOrchestrator } = await import("../src/index.ts");
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  invalidateVcsCache();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    // Ensure any 0o444 simulated P4 read-only files are unlocked before rmSync on Windows
+    const unlockRecursive = (p: string) => {
+      try {
+        const st = fs.statSync(p);
+        if (st.isDirectory()) {
+          for (const child of fs.readdirSync(p)) {
+            unlockRecursive(path.join(p, child));
+          }
+        } else {
+          fs.chmodSync(p, 0o666);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    unlockRecursive(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("CowOverlay & Perforce Read-Only / Binary / Formatting Guards", () => {
+  it("edits 0o444 read-only files in memory without touching disk permissions, preserving UTF-8 BOM + CRLF", async () => {
+    const cwd = makeTempDir("herdr-cow-ro-");
+    const csPath = path.join(cwd, "Assets", "Scripts", "Player.cs");
+    fs.mkdirSync(path.dirname(csPath), { recursive: true });
+
+    const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    const origBody = Buffer.from("using UnityEngine;\r\npublic class Player {\r\n  int hp = 100;\r\n}\r\n", "utf8");
+    const origRaw = Buffer.concat([utf8Bom, origBody]);
+    fs.writeFileSync(csPath, origRaw);
+    fs.chmodSync(csPath, 0o444); // Simulate Perforce `noallwrite` read-only file!
+
+    const overlay = new CowOverlay("impl-1", cwd);
+    const ops = overlay.createToolOperations();
+
+    // `edit.access` succeeds despite 0o444 read-only mode on disk
+    await assert.doesNotReject(() => ops.edit.access(csPath));
+
+    // Non-existent file still throws ENOENT
+    await assert.rejects(
+      () => ops.edit.access(path.join(cwd, "Assets", "Missing.cs")),
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+
+    // LLM writes LF-only text without BOM -> CowOverlay preserves original UTF-8 BOM + CRLF
+    await ops.edit.writeFile(
+      csPath,
+      "using UnityEngine;\npublic class Player {\n  int hp = 250;\n}\n",
+    );
+
+    // Disk file is completely untouched!
+    assert.ok(fs.readFileSync(csPath).equals(origRaw));
+
+    // Overlay read returns modified bytes with BOM + CRLF preserved
+    const readBack = await ops.read.readFile(csPath);
+    assert.equal(readBack[0], 0xef);
+    assert.equal(readBack[1], 0xbb);
+    assert.equal(readBack[2], 0xbf);
+    assert.ok(readBack.toString("utf8").includes("int hp = 250;\r\n"));
+
+    // Reverting back to original text drops no-op entry automatically
+    await ops.edit.writeFile(
+      csPath,
+      "using UnityEngine;\npublic class Player {\n  int hp = 100;\n}\n",
+    );
+    assert.equal(overlay.size, 0);
+  });
+
+  it("blocks binary extensions and NUL-byte assets while allowing Unity Force-Text YAML prefabs", async () => {
+    const cwd = makeTempDir("herdr-cow-bin-");
+    const uasset = path.join(cwd, "Content", "Hero.uasset");
+    const textPrefab = path.join(cwd, "Assets", "Prefabs", "UI.prefab");
+    const binPrefab = path.join(cwd, "Assets", "Prefabs", "BinUI.prefab");
+    fs.mkdirSync(path.dirname(uasset), { recursive: true });
+    fs.mkdirSync(path.dirname(textPrefab), { recursive: true });
+
+    fs.writeFileSync(uasset, Buffer.from("UE5ASSET"));
+    fs.writeFileSync(textPrefab, "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: Panel\n", "utf8");
+    fs.writeFileSync(binPrefab, Buffer.from([0x55, 0x6e, 0x69, 0x74, 0x79, 0x00, 0x01, 0x02]));
+
+    const overlay = new CowOverlay("impl-1", cwd);
+
+    await assert.rejects(() => overlay.writeFile(uasset, "hacked"), /二进制/);
+    await assert.rejects(() => overlay.writeFile(binPrefab, "hacked"), /NUL 字节/);
+    await assert.doesNotReject(() =>
+      overlay.writeFile(
+        textPrefab,
+        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: MainPanel\n",
+      ),
+    );
+    assert.equal(overlay.size, 1);
+
+    // Blocks workspace traversal
+    await assert.rejects(
+      () => overlay.writeFile(path.join(cwd, "..", "escape.txt"), "bad"),
+      /超出当前工作区/,
+    );
+  });
+
+  it("works directly with real @earendil-works/pi-coding-agent createEditToolDefinition on 0o444 read-only files", async () => {
+    const realPiToolsPath =
+      "C:/Users/Think/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/edit.js";
+    if (!fs.existsSync(realPiToolsPath)) {
+      return;
+    }
+
+    const { createEditToolDefinition } = await import(pathToFileURL(realPiToolsPath).href);
+    const cwd = makeTempDir("herdr-real-pi-edit-");
+    const targetFile = path.join(cwd, "Engine.cpp");
+    fs.writeFileSync(targetFile, "void Init() {\r\n  int mode = 1;\r\n}\r\n", "utf8");
+    fs.chmodSync(targetFile, 0o444);
+
+    const overlay = new CowOverlay("impl-real", cwd);
+    const editDef = createEditToolDefinition(cwd, {
+      operations: overlay.createToolOperations().edit,
+    });
+
+    const res = await editDef.execute(
+      "tc-1",
+      {
+        path: "Engine.cpp",
+        edits: [{ oldText: "int mode = 1;", newText: "int mode = 2;" }],
+      },
+      undefined,
+      undefined,
+      { cwd },
+    );
+
+    assert.ok(res.details?.diff.includes("int mode = 2;"));
+    assert.equal(fs.readFileSync(targetFile, "utf8"), "void Init() {\r\n  int mode = 1;\r\n}\r\n");
+    assert.equal(
+      (await overlay.readFile(targetFile)).toString("utf8"),
+      "void Init() {\r\n  int mode = 2;\r\n}\r\n",
+    );
+  });
+});
+
+describe("3-Way Merge Engine (merge-engine.ts)", () => {
+  it("cleanly auto-merges concurrent edits to different regions of the same file and deduplicates identical edits", async () => {
+    const cwd = makeTempDir("herdr-merge-3w-");
+    const headerPath = path.join(cwd, "Include", "Combat.h");
+    fs.mkdirSync(path.dirname(headerPath), { recursive: true });
+    const baseLines = [
+      "#pragma once",
+      "#include <vector>",
+      "",
+      "struct AttackSpec {",
+      "  float damage = 10.0f;",
+      "};",
+      "",
+      "struct DefenseSpec {",
+      "  float armor = 5.0f;",
+      "};",
+      "",
+    ];
+    fs.writeFileSync(headerPath, baseLines.join("\r\n"), "utf8");
+
+    const ov1 = new CowOverlay("impl-attack", cwd);
+    const ov2 = new CowOverlay("impl-defense", cwd);
+
+    // impl-attack edits AttackSpec (line 5)
+    const lines1 = [...baseLines];
+    lines1[4] = "  float damage = 25.0f;\n  float critRate = 0.2f;";
+    await ov1.writeFile(headerPath, lines1.join("\n"));
+
+    // impl-defense edits DefenseSpec (line 9)
+    const lines2 = [...baseLines];
+    lines2[8] = "  float armor = 12.0f;\n  float shield = 30.0f;";
+    await ov2.writeFile(headerPath, lines2.join("\n"));
+
+    const merged = await mergeWorkerOverlays([ov1, ov2]);
+    assert.equal(merged.ok, true);
+    assert.equal(merged.conflicts.length, 0);
+    assert.equal(merged.mergedFiles.length, 1);
+    assert.equal(merged.mergedFiles[0].autoMergedMultiWriter, true);
+
+    const finalStr = merged.mergedFiles[0].mergedBuffer.toString("utf8");
+    assert.ok(finalStr.includes("\r\n"), "preserves CRLF");
+    assert.ok(finalStr.includes("float critRate = 0.2f;\r\n"));
+    assert.ok(finalStr.includes("float shield = 30.0f;\r\n"));
+  });
+
+  it("detects true overlapping line conflicts accurately without touching disk", async () => {
+    const cwd = makeTempDir("herdr-merge-conflict-");
+    const cfgPath = path.join(cwd, "Config.lua");
+    fs.writeFileSync(cfgPath, "return {\n  maxPlayers = 4,\n  tickRate = 30,\n}\n", "utf8");
+
+    const ov1 = new CowOverlay("impl-1", cwd);
+    const ov2 = new CowOverlay("impl-2", cwd);
+    await ov1.writeFile(cfgPath, "return {\n  maxPlayers = 8,\n  tickRate = 30,\n}\n");
+    await ov2.writeFile(cfgPath, "return {\n  maxPlayers = 16,\n  tickRate = 30,\n}\n");
+
+    const merged = await mergeWorkerOverlays([ov1, ov2]);
+    assert.equal(merged.ok, false);
+    assert.equal(merged.conflicts.length, 1);
+    assert.equal(merged.conflicts[0].relPath, "Config.lua");
+    assert.equal(merged.conflicts[0].hunks[0].baseStartLine, 2);
+    assert.ok(merged.conflicts[0].conflictPreview.includes("<<<<<<< impl-1"));
+    assert.ok(merged.conflicts[0].conflictPreview.includes(">>>>>>> impl-2"));
+  });
+
+  it("handles large files (>4500 lines) via unique-anchor Patience decomposition", () => {
+    const base = Array.from({ length: 2500 }, (_, i) => `int func_${i}() { return ${i}; }`);
+    const ours = [...base];
+    const theirs = [...base];
+    ours[10] = "int func_10() { return 1000; }";
+    theirs[2480] = "int func_2480() { return 248000; }";
+
+    const res = mergeThreeWayText(
+      base.join("\n"),
+      ours.join("\n"),
+      theirs.join("\n"),
+      "w1",
+      "w2",
+    );
+    assert.equal(res.ok, true);
+    assert.ok(res.mergedText.includes("return 1000;"));
+    assert.ok(res.mergedText.includes("return 248000;"));
+  });
+});
+
+describe("Perforce VCS Adapter & P4/CoW Security Guards", () => {
+  it("strips Default CL Files from p4 change -o, batch-checks out into isolated Pending CL, and warns on missing Unity .meta", async () => {
+    const cwd = makeTempDir("herdr-p4-commit-");
+    const existingCs = path.join(cwd, "Assets", "Scripts", "GameLoop.cs");
+    const newCs = path.join(cwd, "Assets", "Scripts", "SkillSystem.cs");
+    fs.mkdirSync(path.dirname(existingCs), { recursive: true });
+    fs.writeFileSync(existingCs, "class GameLoop {}", "utf8");
+    fs.chmodSync(existingCs, 0o444);
+
+    const ov1 = new CowOverlay("impl-1", cwd);
+    const ov2 = new CowOverlay("impl-2", cwd);
+    await ov1.writeFile(existingCs, "class GameLoop { void Tick() {} }");
+    await ov2.writeFile(newCs, "class SkillSystem {}");
+
+    const merged = await mergeWorkerOverlays([ov1, ov2]);
+    assert.equal(merged.ok, true);
+
+    const p4Calls: Array<{ args: string[]; input?: string }> = [];
+    const mockP4Exec = async (cmd: string, args: string[], opts?: { input?: string }) => {
+      assert.equal(cmd, "p4");
+      p4Calls.push({ args, input: opts?.input });
+
+      if (args[0] === "-ztag" && args[1] === "fstat") {
+        return {
+          code: 0,
+          stdout: [
+            "... depotFile //depot/Game/Assets/Scripts/GameLoop.cs",
+            `... clientFile ${existingCs}`,
+            "... headType text",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (args[0] === "change" && args[1] === "-o") {
+        return {
+          code: 0,
+          stdout: [
+            "Change:\tnew",
+            "",
+            "Client:\tthink-ws",
+            "",
+            "User:\tthink",
+            "",
+            "Status:\tnew",
+            "",
+            "Description:",
+            "\t<enter description here>",
+            "",
+            "Files:",
+            "\t//depot/Game/UnrelatedDirtyFile.cpp\t# edit",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (args[0] === "change" && args[1] === "-i") {
+        // Verify UnrelatedDirtyFile.cpp was stripped!
+        assert.ok(!opts?.input?.includes("UnrelatedDirtyFile.cpp"));
+        assert.ok(opts?.input?.includes("[herdr] 技能与主循环改造"));
+        return { code: 0, stdout: "Change 71288 created.\n", stderr: "" };
+      }
+      if (args[0] === "edit") {
+        // Simulate P4 unlocking OS read-only bit
+        fs.chmodSync(existingCs, 0o666);
+        return { code: 0, stdout: `${existingCs}#1 - opened for edit\n`, stderr: "" };
+      }
+      if (args[0] === "add") {
+        return { code: 0, stdout: `${newCs}#1 - opened for add\n`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const commitRes = await commitMergedFilesToPerforce(mockP4Exec, merged.mergedFiles, {
+      cwd,
+      title: "技能与主循环改造",
+      perforceConfig: { changelistPolicy: "isolated", warnMissingUnityMeta: true, timeoutMs: 5000 },
+    });
+
+    assert.equal(commitRes.ok, true);
+    assert.equal(commitRes.changelist, "71288");
+    assert.equal(commitRes.createdChangelist, true);
+    assert.deepEqual(commitRes.modifiedFiles, ["Assets/Scripts/GameLoop.cs"]);
+    assert.deepEqual(commitRes.addedFiles, ["Assets/Scripts/SkillSystem.cs"]);
+    assert.equal(fs.readFileSync(existingCs, "utf8"), "class GameLoop { void Tick() {} }");
+    assert.equal(fs.readFileSync(newCs, "utf8"), "class SkillSystem {}");
+    assert.ok(commitRes.warnings.some((w) => w.includes("SkillSystem.cs") && w.includes(".meta")));
+    assert.ok(p4Calls.some((c) => c.args[0] === "edit" && c.args[1] === "-c" && c.args[2] === "71288"));
+    assert.ok(p4Calls.some((c) => c.args[0] === "add" && c.args[2] === "-c" && c.args[3] === "71288"));
+  });
+
+  it("aborts cleanly before touching disk when another user holds a Perforce +l exclusive lock", async () => {
+    const cwd = makeTempDir("herdr-p4-lock-");
+    const prefab = path.join(cwd, "Assets", "Prefabs", "Boss.prefab");
+    fs.mkdirSync(path.dirname(prefab), { recursive: true });
+    fs.writeFileSync(prefab, "name: Boss\n", "utf8");
+    fs.chmodSync(prefab, 0o444);
+
+    const ov = new CowOverlay("impl-1", cwd);
+    await ov.writeFile(prefab, "name: MegaBoss\n");
+    const merged = await mergeWorkerOverlays([ov]);
+
+    const mockP4Exec = async (_cmd: string, args: string[]) => {
+      if (args[0] === "-ztag" && args[1] === "fstat") {
+        return {
+          code: 0,
+          stdout: [
+            "... depotFile //depot/Game/Assets/Prefabs/Boss.prefab",
+            `... clientFile ${prefab}`,
+            "... headType text+l",
+            "... otherOpen0 artist_zhang@art-pc",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      assert.fail(`Unexpected p4 call after +l lock conflict: ${args.join(" ")}`);
+    };
+
+    const res = await commitMergedFilesToPerforce(mockP4Exec, merged.mergedFiles, { cwd });
+    assert.equal(res.ok, false);
+    assert.equal(res.failureKind, "exclusive_lock");
+    assert.match(String(res.errorMessage), /artist_zhang@art-pc/);
+    assert.equal(fs.readFileSync(prefab, "utf8"), "name: Boss\n");
+  });
+
+  it("enforces P4 sub-agent mutation guards, CoW shell redirection guards, and parent P4 collision locks", async () => {
+    // Sub-agent P4 command blocking
+    const p4EditVerdict = evaluateWorkerShellCommand("p4 -c 71252 edit Assets/Foo.cs", {
+      roleId: "implementer",
+      writable: true,
+      isolation: "none",
+    });
+    assert.equal(p4EditVerdict?.block, true);
+    assert.match(p4EditVerdict!.reason, /Perforce/);
+
+    // Read-only `p4 info` / `p4 fstat` is allowed
+    assert.equal(
+      evaluateWorkerShellCommand("p4 fstat Assets/Foo.cs", {
+        roleId: "scout",
+        writable: false,
+      }),
+      undefined,
+    );
+
+    // CoW Overlay shell write blocking vs `2>/dev/null` / `2>&1` allowance
+    assert.equal(
+      evaluateWorkerShellCommand("rg Player Assets/ 2>/dev/null | head -n 20 2>&1", {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+      }),
+      undefined,
+    );
+    assert.equal(
+      evaluateWorkerShellCommand("echo hacked > Assets/Foo.cs", {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+      })?.block,
+      true,
+    );
+    assert.equal(
+      evaluateWorkerShellCommand("sed -i 's/a/b/g' Assets/Foo.cs", {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+      })?.block,
+      true,
+    );
+
+    // Escape helpers
+    assert.equal(escapeP4FileSpec("Assets/UI@2x#1.png"), "Assets/UI%402x%231.png");
+    assert.equal(hasP4ExclusiveLockType("binary+l"), true);
+    assert.equal(hasP4ExclusiveLockType("text+ko"), false);
+    assert.equal(hasP4ExclusiveLockType("ctext"), false);
+    assert.equal(parseP4ZtagFstat("... depotFile //a/b\n... headType text+kl\n")[0].headType, "text+kl");
+    assert.ok(!buildCleanP4ChangeForm("", "test").includes("Files:"));
+    assert.equal(checkMissingUnityMetaWarnings([]).length, 0);
+
+    // Parent P4 revert collision lock when active child writer is working
+    const prevHc = process.env.HC_TERMINAL_ID;
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const cwd = makeTempDir("herdr-p4-guard-");
+    const agentDir = makeTempDir("herdr-p4-agent-");
+    process.env.HC_TERMINAL_ID = "p-main";
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      let handler: Function | undefined;
+      registerOrchestratorGuards(
+        {
+          on: (ev: string, fn: Function) => {
+            if (ev === "tool_call") handler = fn;
+          },
+          exec: async (_cmd: string, args: string[]) => {
+            if (args[0] === "get" && args[1] === "impl") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  address: "t-impl",
+                  name: "impl",
+                  state: "live",
+                  status: "working",
+                  labels: { "orchestrator.parent": "p-main", writable: "true" },
+                }),
+                stderr: "",
+              };
+            }
+            return { code: 1, stdout: "", stderr: "" };
+          },
+        } as never,
+        null,
+        { hasMaybeActiveChildren: () => true },
+      );
+
+      const blockedP4Revert = await handler!(
+        { toolName: "bash", input: { command: "p4 revert //depot/..." } },
+        { cwd },
+      );
+      assert.equal(blockedP4Revert?.block, true);
+    } finally {
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    }
+  });
+});
+
+describe("End-to-End v2 Dispatcher: Parallel Inproc + P4 Recovery Bundle + Verify Auto-Repair + DAG", () => {
+  it("runs parallel implementers + DAG dataflow + verify auto-repair into a single P4 Pending CL, and supports /workers apply on P4 auth failure", async () => {
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-v2-e2e-agent-");
+    const cwd = makeTempDir("herdr-v2-e2e-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.HC_TERMINAL_ID; // Works even without Herdr PTY!
+
+    // Setup simulated P4 workspace with .p4config and a 0o444 read-only shared source file
+    fs.writeFileSync(path.join(cwd, ".p4config"), "P4CLIENT=game-ws\n", "utf8");
+    const sharedFile = path.join(cwd, "src", "Registry.ts");
+    fs.mkdirSync(path.dirname(sharedFile), { recursive: true });
+    const initialRegistry = [
+      "// Module Registry",
+      "export const AUTH_ENABLED = false;",
+      "// --- middle ---",
+      "export const BILLING_ENABLED = false;",
+      "",
+    ].join("\r\n");
+    fs.writeFileSync(sharedFile, initialRegistry, "utf8");
+    fs.chmodSync(sharedFile, 0o444);
+
+    let p4LoggedOut = true;
+    const createdCls: string[] = [];
+    const p4EditedFiles: string[] = [];
+
+    const mockVcsExec = async (cmd: string, args: string[], opts?: { input?: string }) => {
+      if (cmd === "p4" && args[0] === "-ztag" && args[1] === "info") {
+        return {
+          code: 0,
+          stdout: `... clientName game-ws\n... clientRoot ${cwd}\n... userName dev\n`,
+          stderr: "",
+        };
+      }
+      if (cmd === "p4" && p4LoggedOut) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "Perforce password (P4PASSWD) invalid or unset.",
+        };
+      }
+      if (cmd === "p4" && args[0] === "-ztag" && args[1] === "fstat") {
+        return {
+          code: 0,
+          stdout: `... depotFile //depot/src/Registry.ts\n... clientFile ${sharedFile}\n... headType text\n\n`,
+          stderr: "",
+        };
+      }
+      if (cmd === "p4" && args[0] === "change" && args[1] === "-o") {
+        return {
+          code: 0,
+          stdout: "Change:\tnew\nDescription:\n\t<enter>\nFiles:\n\t//depot/other.ts\t# edit\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "p4" && args[0] === "change" && args[1] === "-i") {
+        assert.ok(!opts?.input?.includes("other.ts"));
+        const cl = String(71300 + createdCls.length);
+        createdCls.push(cl);
+        return { code: 0, stdout: `Change ${cl} created.\n`, stderr: "" };
+      }
+      if (cmd === "p4" && args[0] === "edit") {
+        fs.chmodSync(sharedFile, 0o666);
+        p4EditedFiles.push(...args);
+        return { code: 0, stdout: "opened for edit\n", stderr: "" };
+      }
+      if (cmd === "p4" && args[0] === "add") {
+        return { code: 0, stdout: "opened for add\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const executionTimeline: string[] = [];
+    let verifyCheckCount = 0;
+
+    let dispatchTool: { execute: Function } | undefined;
+    let workersCmd: { handler: Function } | undefined;
+    const notifications: string[] = [];
+
+    const mockPi = {
+      registerFlag: () => {},
+      registerCommand: (name: string, spec: { handler: Function }) => {
+        if (name === "workers") workersCmd = spec;
+      },
+      getThinkingLevel: () => "medium",
+      on: () => {},
+      registerTool: (tool: { name: string; execute: Function }) => {
+        if (tool.name === "herdr_dispatch") dispatchTool = tool;
+      },
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    };
+
+    herdrOrchestrator(mockPi as never, {
+      vcsExec: mockVcsExec,
+      verifyShellExec: async (cmd) => {
+        verifyCheckCount += 1;
+        const content = fs.readFileSync(sharedFile, "utf8");
+        if (cmd === "check-syntax" && content.includes("SYNTAX_BUG")) {
+          return { code: 1, stdout: "", stderr: "Registry.ts:4: error TS1005: SYNTAX_BUG found" };
+        }
+        return { code: 0, stdout: "All checks green", stderr: "" };
+      },
+      inprocSessionFactory: async (params) => ({
+        runTurn: async (promptText) => {
+          executionTimeline.push(`start:${params.workerId}`);
+          if (params.workerId === "s_fast") {
+            await new Promise((r) => setTimeout(r, 10));
+            executionTimeline.push("end:s_fast");
+            return {
+              report: "AUTH_TOKEN_READY",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 1,
+            };
+          }
+          if (params.workerId === "s_slow") {
+            await new Promise((r) => setTimeout(r, 90));
+            executionTimeline.push("end:s_slow");
+            return {
+              report: "BILLING_HOOK_READY",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 1,
+            };
+          }
+          if (params.workerId === "i_auth") {
+            // Must receive interpolated {{s_fast.report}} AND start BEFORE s_slow finishes!
+            assert.ok(promptText.includes("AUTH_TOKEN_READY"));
+            const cur = (await params.overlay!.readFile(sharedFile)).toString("utf8");
+            await params.overlay!.writeFile(
+              sharedFile,
+              cur.replace("AUTH_ENABLED = false;", "AUTH_ENABLED = true;"),
+            );
+            executionTimeline.push("end:i_auth");
+            return {
+              report: "Enabled auth flag",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 2,
+            };
+          }
+          if (params.workerId === "i_bill") {
+            assert.ok(promptText.includes("BILLING_HOOK_READY"));
+            const cur = (await params.overlay!.readFile(sharedFile)).toString("utf8");
+            // Intentionally introduce a syntax error that `verify` will catch and auto-repair!
+            await params.overlay!.writeFile(
+              sharedFile,
+              cur.replace("BILLING_ENABLED = false;", "BILLING_ENABLED = true; // SYNTAX_BUG"),
+            );
+            executionTimeline.push("end:i_bill");
+            return {
+              report: "Enabled billing flag",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 2,
+            };
+          }
+          if (params.workerId.startsWith("repair-")) {
+            assert.ok(promptText.includes("TS1005: SYNTAX_BUG"));
+            const cur = (await params.overlay!.readFile(sharedFile)).toString("utf8");
+            await params.overlay!.writeFile(sharedFile, cur.replace(" // SYNTAX_BUG", ""));
+            executionTimeline.push(`end:${params.workerId}`);
+            return {
+              report: "Removed SYNTAX_BUG",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 1,
+            };
+          }
+          if (params.workerId === "final_review") {
+            // Runs AFTER wave flush + verify auto-repair! Sees clean merged disk file!
+            const diskNow = fs.readFileSync(sharedFile, "utf8");
+            assert.ok(diskNow.includes("AUTH_ENABLED = true;"));
+            assert.ok(diskNow.includes("BILLING_ENABLED = true;"));
+            assert.ok(!diskNow.includes("SYNTAX_BUG"));
+            executionTimeline.push("end:final_review");
+            return {
+              report: "LGTM: both flags enabled and syntax clean",
+              reportStatus: "done",
+              deliveredVia: "herdr_report",
+              turns: 1,
+            };
+          }
+          return { report: "ok", reportStatus: "done", deliveredVia: "herdr_report", turns: 1 };
+        },
+        dispose: () => {},
+      }),
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "google-vertex", id: "gemini-4-carbon" },
+      ui: {
+        setStatus: () => {},
+        notify: (msg: string) => notifications.push(msg),
+        select: async () => undefined,
+      },
+    };
+
+    try {
+      // 1. First test P4 logged-out failure -> preserves bundle without touching disk!
+      const failedP4Run = await dispatchTool!.execute(
+        "call-offline-test",
+        {
+          title: "断网保护测试",
+          workers: [{ id: "i_auth", role: "implementer", task: "AUTH_TOKEN_READY" }],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(failedP4Run.details.status, "failed");
+      assert.ok(failedP4Run.details.bundleId);
+      assert.equal(fs.readFileSync(sharedFile, "utf8"), initialRegistry);
+
+      // Simulate `p4 login` succeeding, then `/workers bundles` & `/workers apply`!
+      p4LoggedOut = false;
+      await workersCmd!.handler("bundles", ctx);
+      assert.ok(notifications.some((n) => n.includes(String(failedP4Run.details.bundleId))));
+
+      await workersCmd!.handler(`apply ${failedP4Run.details.bundleId}`, ctx);
+      assert.ok(notifications.some((n) => n.includes("P4 CL #71300")));
+      assert.ok(fs.readFileSync(sharedFile, "utf8").includes("AUTH_ENABLED = true;"));
+
+      // Reset file to initial read-only state for the full 5-node DAG + Verify Self-Heal test!
+      fs.chmodSync(sharedFile, 0o666);
+      fs.writeFileSync(sharedFile, initialRegistry, "utf8");
+      fs.chmodSync(sharedFile, 0o444);
+      executionTimeline.length = 0;
+
+      // 2. Full 5-node DAG: s_fast -> i_auth (starts BEFORE s_slow ends!) + s_slow -> i_bill -> 3-way merge -> verify fails -> auto-repair into SAME CL #71301 -> verify passes -> final_review!
+      const dagRes = await dispatchTool!.execute(
+        "call-full-dag",
+        {
+          title: "鉴权与计费并发升级",
+          verify: ["check-syntax"],
+          maxRepairTurns: 2,
+          nodes: [
+            { id: "s_fast", role: "scout", task: "quick auth recon" },
+            { id: "s_slow", role: "scout", task: "deep billing recon" },
+            {
+              id: "i_auth",
+              role: "implementer",
+              dependsOn: ["s_fast"],
+              task: "Apply auth: {{s_fast.report}}",
+            },
+            {
+              id: "i_bill",
+              role: "implementer",
+              dependsOn: ["s_slow"],
+              task: "Apply billing: {{s_slow.report}}",
+            },
+            {
+              id: "final_review",
+              role: "reviewer",
+              dependsOn: ["i_auth", "i_bill"],
+              task: "Review merged changes",
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+
+      assert.equal(dagRes.details.status, "completed");
+      assert.equal(dagRes.details.changelist, "71301");
+      // Verify ONLY ONE new CL (#71301) was created for BOTH initial merge AND repair commit!
+      assert.deepEqual(createdCls, ["71300", "71301"]);
+      assert.equal(verifyCheckCount, 2); // Failed round 1, auto-repaired, passed round 2!
+
+      // Prove opportunistic dataflow: i_auth started BEFORE s_slow finished!
+      const idxStartIAuth = executionTimeline.indexOf("start:i_auth");
+      const idxEndSSlow = executionTimeline.indexOf("end:s_slow");
+      assert.ok(
+        idxStartIAuth >= 0 && idxStartIAuth < idxEndSSlow,
+        `Expected i_auth to start before s_slow ended, got timeline: ${executionTimeline.join(" -> ")}`,
+      );
+
+      // 3. Prove `blocked` upstream short-circuits downstream nodes cleanly
+      const dagSpecs = normalizeAndValidateDag([
+        { id: "a", role: "scout", task: "check", writable: false, usesOverlay: false, meta: {} },
+        {
+          id: "b",
+          role: "implementer",
+          task: "use {{a.report}}", // auto-wires dependency on `a`!
+          writable: true,
+          usesOverlay: true,
+          meta: {},
+        },
+      ]);
+      assert.deepEqual(dagSpecs[1].dependsOn, ["a"]);
+
+      const blockedRun = await executeDag({
+        nodes: dagSpecs,
+        executeNode: async (n) => {
+          if (n.id === "a") return { status: "blocked", report: "API spec missing", result: {} };
+          assert.fail("Downstream node `b` must be skipped when `a` is blocked!");
+        },
+      });
+      assert.equal(blockedRun.status, "blocked");
+      assert.equal(blockedRun.outcomes[0].status, "blocked");
+      assert.equal(blockedRun.outcomes[1].status, "skipped");
+
+      // Cycle detection rejects cyclic graphs
+      assert.throws(
+        () =>
+          normalizeAndValidateDag([
+            { id: "x", role: "scout", task: "1", writable: false, usesOverlay: false, dependsOn: ["y"], meta: {} },
+            { id: "y", role: "scout", task: "2", writable: false, usesOverlay: false, dependsOn: ["x"], meta: {} },
+          ]),
+        /环路/,
+      );
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+});

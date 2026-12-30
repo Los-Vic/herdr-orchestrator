@@ -21,6 +21,14 @@
     "autoCloseOnDone": true,
     "maxTaskFiles": 60
   },
+  "vcs": {
+    "mode": "auto",
+    "perforce": {
+      "changelistPolicy": "isolated",
+      "warnMissingUnityMeta": true,
+      "timeoutMs": 10000
+    }
+  },
   "tiers": {
     "deep": {
       "provider": "anthropic",
@@ -45,9 +53,11 @@
   },
   "roles": {
     "implementer": {
-      "description": "可写实现角色（按确定性施工单修改代码与配置）",
+      "description": "可写实现角色（inproc 模式下支持 CoW Overlay 多实例并发，PTY 模式下保持单写者安全）",
       "tier": "fast",
       "terminal": "impl",
+      "runtime": "auto",
+      "isolation": "overlay",
       "placement": "split",
       "writable": true,
       "singleton": true
@@ -56,6 +66,7 @@
       "description": "只读侦察角色（检索文档、代码与调用链）",
       "tier": "lite",
       "terminal": "scout",
+      "runtime": "auto",
       "placement": "split",
       "writable": false,
       "singleton": false,
@@ -67,9 +78,10 @@
       "tier": "plan",
       "thinking": "medium",
       "terminal": "review",
+      "runtime": "auto",
       "placement": "split",
       "writable": false,
-      "singleton": true,
+      "singleton": false,
       "maxTurnsHint": 12,
       "tools": ["read", "grep", "find", "ls", "bash"]
     }

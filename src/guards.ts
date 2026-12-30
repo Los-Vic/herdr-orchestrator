@@ -17,11 +17,27 @@ import {
 const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
 const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n]|\$\(|\`)\s*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
 const GIT_GLOBAL_OPTS = String.raw`(?:-C\s+\S+\s+|-c\s+\S+\s+|--(?:no-pager|git-dir=\S+|work-tree=\S+)\s+)*`;
+const P4_GLOBAL_OPTS = String.raw`(?:-(?:[cCdHpPsuvx]\s+\S+|G|s|q|z\s*\S+|--field\s+\S+)\s+)*`;
 
 const GIT_MUTATION_RE = new RegExp(
   `${CMD_START}git(?:\\.exe)?\\s+${GIT_GLOBAL_OPTS}(?:commit|push|merge|rebase|reset|cherry-pick|revert|tag|checkout|restore|clean|stash|apply|am)\\b`,
   "i",
 );
+const P4_SUBAGENT_MUTATION_RE = new RegExp(
+  `${CMD_START}p4(?:\\.exe)?\\s+${P4_GLOBAL_OPTS}(?:submit|push|revert|sync|update|shelve|unshelve|resolve|integrate|merge|delete|move|rename|clean|reconcile|edit|add|reopen|lock|unlock)\\b`,
+  "i",
+);
+const P4_PARENT_COLLISION_RE = new RegExp(
+  `${CMD_START}p4(?:\\.exe)?\\s+${P4_GLOBAL_OPTS}(?:submit|push|revert|sync|update|unshelve|resolve|integrate|merge|delete|move|rename|clean|reconcile)\\b`,
+  "i",
+);
+const COW_SHELL_TOOL_WRITE_RE = new RegExp(
+  `${CMD_START}(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|chmod|attrib|tee)\\b|${CMD_START}(?:sed|perl)(?:\\.exe)?\\s+(?:[^;&|\\n]*\\s)?(?:--in-place\\b|-[a-zA-Z]*i)`,
+  "i",
+);
+// Match `>` or `>>` file redirections while ignoring `2>&1`, `>&2`, `<<`, `<<<`, arithmetic, and `/dev/null` or `NUL`
+const COW_SHELL_REDIRECT_RE =
+  /(?:^|[^<>0-9&])(?:\d+)?>>?(?!&|<|>)\s*(?!\/dev\/null\b|nul\b|"\/dev\/null"|'\/dev\/null')\S+/i;
 const NESTED_HC_RUN_RE = new RegExp(`${CMD_START}hc(?:\\.exe)?\\s+run\\b`, "i");
 const HC_FILE_MUTATION_RE = new RegExp(
   `${CMD_START}hc(?:\\.exe)?\\s+file\\s+(?:write|edit)\\b`,
@@ -287,6 +303,75 @@ async function findActiveWritableChild(
   );
 }
 
+export interface WorkerShellGuardContext {
+  roleId: string;
+  writable: boolean;
+  isolation?: "none" | "overlay";
+  allowGitCommit?: boolean;
+  allowNestedDispatch?: boolean;
+}
+
+export function evaluateWorkerShellCommand(
+  rawCommand: string,
+  ctx: WorkerShellGuardContext,
+): { block: true; reason: string } | undefined {
+  const scannedCmd = stripShellDataPayloads(rawCommand);
+
+  if (!ctx.writable && HC_FILE_MUTATION_RE.test(scannedCmd)) {
+    return {
+      block: true,
+      reason: `当前会话角色 "${ctx.roleId}" 为只读权限（writable: false），禁止通过 \`hc file write/edit\` 修改文件。`,
+    };
+  }
+
+  if (ctx.isolation === "overlay") {
+    if (
+      HC_FILE_MUTATION_RE.test(scannedCmd) ||
+      COW_SHELL_TOOL_WRITE_RE.test(scannedCmd) ||
+      COW_SHELL_REDIRECT_RE.test(scannedCmd)
+    ) {
+      return {
+        block: true,
+        reason:
+          `当前会话角色 "${ctx.roleId}" 运行在写时复制隔离层（isolation: "overlay"），` +
+          `禁止通过 Shell 重定向或文件变更命令直接修改真实磁盘；请改用内置 \`edit\` 或 \`write\` 工具。`,
+      };
+    }
+  }
+
+  if (!ctx.allowGitCommit) {
+    if (GIT_MUTATION_RE.test(scannedCmd)) {
+      return {
+        block: true,
+        reason: `子角色会话 "${ctx.roleId}" 禁止执行提交、工作区回滚或历史变更类 Git 命令；请由主会话审查后执行。`,
+      };
+    }
+    if (P4_SUBAGENT_MUTATION_RE.test(scannedCmd)) {
+      return {
+        block: true,
+        reason: `子角色会话 "${ctx.roleId}" 禁止直接执行 Perforce 变更命令（p4 edit/add/revert/submit/sync 等）；所有 P4 检出与变更集管理由主会话合并器统一接管。`,
+      };
+    }
+  }
+
+  if (!ctx.allowNestedDispatch) {
+    if (NESTED_HC_RUN_RE.test(scannedCmd) || NESTED_HERDR_OPEN_RE.test(scannedCmd)) {
+      return {
+        block: true,
+        reason: `子角色会话 "${ctx.roleId}" 禁止嵌套派生或关闭分屏终端；如需额外角色支持请用 herdr_report 回报父会话。`,
+      };
+    }
+    if (HC_TERMINAL_CONTROL_RE.test(scannedCmd)) {
+      return {
+        block: true,
+        reason: `子角色会话 "${ctx.roleId}" 禁止执行 hc kill/rm/interrupt 控制其它终端。`,
+      };
+    }
+  }
+
+  return undefined;
+}
+
 export function registerOrchestratorGuards(
   pi: ExtensionAPI,
   currentRole: string | null,
@@ -315,35 +400,13 @@ export function registerOrchestratorGuards(
 
       const cmd = extractShellCommand(event);
       if (cmd) {
-        const scannedCmd = stripShellDataPayloads(cmd);
-        if (!roleSpec?.writable && HC_FILE_MUTATION_RE.test(scannedCmd)) {
-          return {
-            block: true,
-            reason: `当前会话角色 "${currentRole}" 为只读权限（writable: false），禁止通过 \`hc file write/edit\` 修改文件。`,
-          };
-        }
-
-        if (!roleSpec?.allowGitCommit && GIT_MUTATION_RE.test(scannedCmd)) {
-          return {
-            block: true,
-            reason: `子角色会话 "${currentRole}" 禁止执行提交、工作区回滚或历史变更类 Git 命令；请由主会话审查后执行。`,
-          };
-        }
-
-        if (!roleSpec?.allowNestedDispatch) {
-          if (NESTED_HC_RUN_RE.test(scannedCmd) || NESTED_HERDR_OPEN_RE.test(scannedCmd)) {
-            return {
-              block: true,
-              reason: `子角色会话 "${currentRole}" 禁止嵌套派生或关闭分屏终端；如需额外角色支持请用 herdr_report 回报父会话。`,
-            };
-          }
-          if (HC_TERMINAL_CONTROL_RE.test(scannedCmd)) {
-            return {
-              block: true,
-              reason: `子角色会话 "${currentRole}" 禁止执行 hc kill/rm/interrupt 控制其它终端。`,
-            };
-          }
-        }
+        const verdict = evaluateWorkerShellCommand(cmd, {
+          roleId: currentRole,
+          writable: Boolean(roleSpec?.writable),
+          allowGitCommit: roleSpec?.allowGitCommit,
+          allowNestedDispatch: roleSpec?.allowNestedDispatch,
+        });
+        if (verdict) return verdict;
       }
       return;
     }
@@ -381,7 +444,7 @@ export function registerOrchestratorGuards(
     const parentCmd = extractShellCommand(event);
     if (parentCmd) {
       const scannedCmd = stripShellDataPayloads(parentCmd);
-      if (GIT_MUTATION_RE.test(scannedCmd)) {
+      if (GIT_MUTATION_RE.test(scannedCmd) || P4_PARENT_COLLISION_RE.test(scannedCmd)) {
         const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
         if (activeWriter) {
           const label = activeWriter.name ?? activeWriter.address;
@@ -389,7 +452,7 @@ export function registerOrchestratorGuards(
             block: true,
             reason:
               `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在修改工作区，` +
-              `已拦截主会话并发执行变更类 Git 命令。请先等待其完成或执行 hc interrupt ${label}。`,
+              `已拦截主会话并发执行变更类 Git/P4 命令。请先等待其完成或执行 hc interrupt ${label}。`,
           };
         }
       }

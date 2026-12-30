@@ -16,11 +16,15 @@
   },
   "files": [
     "src",
+    "docs",
     "harness.example.json",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
   "pi": {
     "extensions": [
       "./src/index.ts"

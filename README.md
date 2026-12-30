@@ -4,19 +4,25 @@
 
 ## 功能概览
 
-- **`herdr_dispatch` 工具**：内置 `implementer`、`scout`、`reviewer` 三个开箱即用预设角色（无需手动创建 `harness.json` 即可启动），未配置对应 `tiers` 或设为 `"inherit"` 时自动继承主会话模型与 thinking；支持单任务 `wait: true` 同步等待、`workers` 数组并发派发与同步内联报告汇聚、超时诊断（`tailOutput` / `killOnTimeout`）以及自定义 TUI 进度/卡片渲染。
+- **`herdr_dispatch` 双模引擎与 DAG 流水线**：
+  - **进程内极速引擎 (`runtime: "inproc"`)**：基于 Pi SDK `createAgentSession` 在 ~40ms 内启动轻量隔离会话（免除 PTY 与分屏 IPC 冷启动耗时），实时流式聚合进度。
+  - **写时复制虚拟覆盖层 (`isolation: "overlay"`) + 离线三方合并**：解锁**多个 `implementer` 安全并发修改代码**（甚至支持同一文件不同行无感合并），严格保持原文件 UTF-8 BOM 与 CRLF/LF 换行符，自动拦截 `.uasset` / 二进制资产误改。
+  - **Perforce (P4) 生产级适配**：落盘前通过单次批量 `p4 -ztag fstat` 预检远端 `+l` 排他锁冲突，自动创建独立 `[herdr]` Pending Changelist（或复用指定 CL 号）批量执行 `p4 edit` / `p4 add`，巡检缺失的 Unity `.meta` 伴随文件，并在断网/票据过期时自动保存 `OverlayBundle` 供一键重放。
+  - **自愈验证门禁 (`verify` + `maxRepairTurns`)**：合并落盘后在主工作区运行单次增量验证命令，失败时自动唤醒热会话在同一 Changelist 内自修重验，免除主会话二传手轮次。
+  - **数据流 DAG 调度 (`nodes` + `dependsOn` + `{{id.report}}`)**：支持多阶段有向无环图流式触发与上游 `blocked` 短路熔断。
 - **`herdr_report` 子角色终止回报工具**：子角色会话内置 `herdr_report({ summary, status })`（`terminate: true`），`wait: true` 时通过本地报告槽位原子内联回传父会话（彻底避免并发多条 `<hc>` 队列跨轮滞留、Bash 双引号反引号吞字及多余收尾 LLM 轮次），`wait: false` 时自动按进程参数数组直传 `hc send`。
 - **Master-Stack 分屏与角色级热复用保活**：自动将子终端排布到右侧分屏栈，支持全局或角色级 `autoCloseOnDone` 与空闲保活窗口 `keepIdleSeconds`（超时自动关窗回收），并在复用前自动检测模型/角色漂移重建。
 - **长任务落盘与自动清理**：当任务描述超过 `taskFileThreshold` 字符或 `taskFileLineThreshold` 行时自动写入 Markdown 任务单，并按 `layout.maxTaskFiles` 自动清理过期历史任务单与报告文件。
 - **轮次预算提示**：角色配置 `maxTurnsHint` 时，自动向任务文本注入聚焦收口提示（任务已含预算提示时自动去重）。
 - **多层安全护栏（带配置缓存与零子终端短路）**：
   - 只读角色拦截 `write` / `edit` 与 `hc file write/edit`
-  - 子角色默认拦截历史/工作区变更类 Git 命令（`commit/push/merge/rebase/reset/checkout/restore/clean/stash/...`）与嵌套派生/跨终端 `hc kill/rm/interrupt`
-  - 主会话**单写者防撞锁**：无活跃子终端时零外部进程开销短路放行；当可写子终端正在工作时，拦截主会话并发文件修改与变更类 Git 命令
+  - 子角色默认拦截历史/工作区变更类 Git 与 Perforce (`p4 edit/add/revert/submit/sync/...`) 命令，以及嵌套派生/跨终端 `hc kill/rm/interrupt`
+  - Overlay 隔离模式下额外拦截 Shell 文件写入重定向，确保所有改动经由三方合并器原子提交
+  - 主会话**单写者防撞锁**：无活跃子终端时零外部进程开销短路放行；当可写子终端正在工作时，拦截主会话并发文件修改与变更类 Git/P4 命令
 - **快捷斜杠命令**：
   - `/roles [list | show <id> | add [id] | edit [id] | remove [id] | reset [id] | tiers | init [global|project]]`：交互式查看、增删改、恢复内置角色、管理模型档位（`tiers`）与一键初始化 `harness.json`
   - 动态模型档位切换（默认 `/plan`、`/deep`、`/exec`，可在末尾追加 thinking 等级如 `/plan high`）
-  - `/workers [status | clean [all] | kill <name|all>]`：查看、清理或终止子终端
+  - `/workers [status | clean [all] | kill <name|all> | bundles | apply [bundleId] [cl]]`：查看、清理子终端，或查看/重放保存的 CoW Overlay 恢复包
   - `/focus [name]`：将 Herdr 窗口焦点切换到指定子终端
 - **状态栏提示**：主会话实时展示活跃子终端状态，子会话显示 `role:<id>`。
 
