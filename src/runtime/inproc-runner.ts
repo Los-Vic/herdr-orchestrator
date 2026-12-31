@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as piSdk from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -26,7 +28,30 @@ export interface InprocUsageSnapshot {
   contextTokens: number | null;
   contextWindow: number | null;
   outputTokens?: number;
+  totalTokens?: number | null;
+  cacheHitPct?: number | null;
   tokPerSec?: number | null;
+}
+
+export interface InprocToolFrictionItem {
+  key: string;
+  tool: string;
+  count: number;
+  sample: string;
+}
+
+export interface InprocToolSummary {
+  calls: number;
+  errors: number;
+  friction: InprocToolFrictionItem[];
+}
+
+export interface InprocExtensionWorkerContext {
+  workerId: string;
+  role: string;
+  writable: boolean;
+  isolation: IsolationMode;
+  cwd: string;
 }
 
 export interface InprocWorkerProgress {
@@ -44,6 +69,7 @@ export interface InprocTurnResult {
   deliveredVia: "herdr_report" | "assistant_text";
   turns: number;
   usage?: InprocUsageSnapshot;
+  toolSummary?: InprocToolSummary;
 }
 
 export interface InprocSessionHandle {
@@ -60,8 +86,10 @@ export interface CreateInprocSessionParams {
   isolation: IsolationMode;
   overlay?: CowOverlay;
   promptAbs?: string;
+  inprocExtensions?: readonly string[];
   ctx: piSdk.ExtensionContext;
   onProgress?: (progress: InprocWorkerProgress) => void;
+  onWarning?: (warning: string) => void;
 }
 
 export type InprocSessionFactory = (
@@ -105,6 +133,96 @@ export function resolveEffectiveBuiltinTools(roleSpec: RoleSpec): BuiltinToolNam
   }
 
   return ALL_BUILTIN_TOOL_NAMES.filter((name) => selected.has(name));
+}
+
+function extractResultText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object") return "";
+  const obj = result as { content?: unknown; message?: unknown; error?: unknown };
+  if (Array.isArray(obj.content)) {
+    const parts: string[] = [];
+    for (const block of obj.content) {
+      if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+        const text = (block as { text?: unknown }).text;
+        if (typeof text === "string" && text.trim()) parts.push(text);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  if (typeof obj.message === "string") return obj.message;
+  if (typeof obj.error === "string") return obj.error;
+  return "";
+}
+
+export function normalizeInprocErrorKey(toolName: string, resultText: string): string {
+  const firstLine =
+    resultText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? "unknown_error";
+  const normalized = firstLine
+    .replace(/[A-Za-z]:[\\/][^\s"'`]+/g, "<path>")
+    .replace(/(?:\/[\w.-]+){2,}/g, "<path>")
+    .replace(/:\d+(?::\d+)?/g, ":<line>")
+    .replace(/\b0x[0-9a-fA-F]+\b/g, "<hex>")
+    .replace(/\b\d{2,}\b/g, "<num>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  return `${toolName}:${normalized || "unknown_error"}`;
+}
+
+export async function loadInprocExtensionFactories(
+  extensionPaths: readonly string[] | undefined,
+  workerCtx: InprocExtensionWorkerContext,
+): Promise<{ factories: piSdk.ExtensionFactory[]; warnings: string[] }> {
+  const factories: piSdk.ExtensionFactory[] = [];
+  const warnings: string[] = [];
+  if (!extensionPaths || extensionPaths.length === 0) {
+    return { factories, warnings };
+  }
+
+  for (const rawPath of extensionPaths) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+    const expanded =
+      trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+    const absPath = path.isAbsolute(expanded)
+      ? path.normalize(expanded)
+      : path.resolve(workerCtx.cwd, expanded);
+
+    if (!fs.existsSync(absPath)) {
+      warnings.push(`inprocExtension 文件不存在，已跳过: ${absPath}`);
+      continue;
+    }
+
+    try {
+      const mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
+      if (typeof mod.createInprocExtension === "function") {
+        const factory = (
+          mod.createInprocExtension as (ctx: InprocExtensionWorkerContext) => unknown
+        )(workerCtx);
+        if (typeof factory === "function") {
+          factories.push(factory as piSdk.ExtensionFactory);
+          continue;
+        }
+        warnings.push(`inprocExtension createInprocExtension 未返回函数，已跳过: ${absPath}`);
+        continue;
+      }
+      if (typeof mod.default === "function") {
+        factories.push(mod.default as piSdk.ExtensionFactory);
+        continue;
+      }
+      warnings.push(`inprocExtension 未导出 createInprocExtension 或 default 函数，已跳过: ${absPath}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`inprocExtension 加载失败 (${absPath}): ${msg}`);
+    }
+  }
+
+  return { factories, warnings };
 }
 
 function summarizeToolActivity(toolName: string, args: unknown): string {
@@ -292,8 +410,10 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
     isolation,
     overlay,
     promptAbs,
+    inprocExtensions,
     ctx,
     onProgress,
+    onWarning,
   } = params;
 
   const modelFromRegistry = ctx.modelRegistry?.find(
@@ -437,6 +557,20 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
     });
   };
 
+  const { factories: extraFactories, warnings: extWarnings } = await loadInprocExtensionFactories(
+    inprocExtensions,
+    {
+      workerId,
+      role: roleId,
+      writable: roleSpec.writable,
+      isolation,
+      cwd,
+    },
+  );
+  for (const w of extWarnings) {
+    onWarning?.(w);
+  }
+
   const resourceLoader = new piSdk.DefaultResourceLoader({
     cwd,
     agentDir,
@@ -446,7 +580,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
     noPromptTemplates: true,
     noThemes: true,
     appendSystemPrompt: appendPrompts.length > 0 ? appendPrompts : undefined,
-    extensionFactories: [guardExtension],
+    extensionFactories: [guardExtension, ...extraFactories],
   });
   await resourceLoader.reload();
 
@@ -468,12 +602,41 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
   let lastTokPerSec: number | null = null;
   let latestActivity = "thinking";
 
+  let toolCallsCount = 0;
+  let toolErrorsCount = 0;
+  const errorBuckets = new Map<string, InprocToolFrictionItem>();
+
+  const snapshotToolSummary = (): InprocToolSummary | undefined => {
+    if (toolCallsCount === 0 && toolErrorsCount === 0) return undefined;
+    const friction = Array.from(errorBuckets.values())
+      .filter((item) => item.count >= 3)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10)
+      .map((item) => ({ ...item }));
+    return {
+      calls: toolCallsCount,
+      errors: toolErrorsCount,
+      friction,
+    };
+  };
+
   const snapshotUsage = (): InprocUsageSnapshot | undefined => {
     try {
       const stats = typeof session.getSessionStats === "function" ? session.getSessionStats() : null;
       const ctxUsage = typeof session.getContextUsage === "function" ? session.getContextUsage() : null;
       if (!stats && !ctxUsage) return undefined;
+      const inputTok = typeof stats?.tokens?.input === "number" ? stats.tokens.input : 0;
       const outTok = typeof stats?.tokens?.output === "number" ? stats.tokens.output : 0;
+      const cacheReadTok = typeof stats?.tokens?.cacheRead === "number" ? stats.tokens.cacheRead : 0;
+      const cacheWriteTok = typeof stats?.tokens?.cacheWrite === "number" ? stats.tokens.cacheWrite : 0;
+      const totalTokens =
+        typeof stats?.tokens?.total === "number" && Number.isFinite(stats.tokens.total)
+          ? stats.tokens.total
+          : inputTok + outTok + cacheReadTok + cacheWriteTok > 0
+            ? inputTok + outTok + cacheReadTok + cacheWriteTok
+            : null;
+      const cacheDenom = inputTok + cacheReadTok;
+      const cacheHitPct = cacheDenom > 0 ? Math.round((cacheReadTok / cacheDenom) * 100) : null;
       const cost = typeof stats?.cost === "number" && Number.isFinite(stats.cost) ? stats.cost : 0;
       const contextPercent =
         typeof ctxUsage?.percent === "number" && Number.isFinite(ctxUsage.percent)
@@ -493,6 +656,8 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
         contextTokens,
         contextWindow,
         outputTokens: outTok,
+        totalTokens,
+        cacheHitPct,
         tokPerSec: lastTokPerSec,
       };
     } catch {
@@ -522,10 +687,36 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
       lastTurnStartAt = Date.now();
       emitProgress("thinking", true);
     } else if (event.type === "tool_execution_start") {
+      if (event.toolName !== SUBAGENT_REPORT_TOOL_NAME) {
+        toolCallsCount += 1;
+      }
       emitProgress(
         summarizeToolActivity(event.toolName, event.args),
         event.toolName === SUBAGENT_REPORT_TOOL_NAME,
       );
+    } else if (event.type === "tool_execution_end") {
+      if (event.isError && event.toolName !== SUBAGENT_REPORT_TOOL_NAME) {
+        toolErrorsCount += 1;
+        const text = extractResultText(event.result);
+        const key = normalizeInprocErrorKey(String(event.toolName ?? "tool"), text);
+        const existing = errorBuckets.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          const sample =
+            text
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find(Boolean)
+              ?.slice(0, 160) ?? "unknown error";
+          errorBuckets.set(key, {
+            key,
+            tool: String(event.toolName ?? "tool"),
+            count: 1,
+            sample,
+          });
+        }
+      }
     } else if (event.type === "message_end" || event.type === "turn_end") {
       const stats = typeof session.getSessionStats === "function" ? session.getSessionStats() : null;
       const outTok = typeof stats?.tokens?.output === "number" ? stats.tokens.output : prevOutputTokens;
@@ -567,6 +758,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
       }
 
       const finalUsage = snapshotUsage();
+      const finalToolSummary = snapshotToolSummary();
       const reportSnapshot = capturedReport as {
         summary: string;
         status: WorkerReportStatus;
@@ -578,6 +770,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
           deliveredVia: "herdr_report",
           turns: Math.max(1, totalTurns),
           ...(finalUsage ? { usage: finalUsage } : {}),
+          ...(finalToolSummary ? { toolSummary: finalToolSummary } : {}),
         };
       }
 
@@ -588,6 +781,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
         deliveredVia: "assistant_text",
         turns: Math.max(1, totalTurns),
         ...(finalUsage ? { usage: finalUsage } : {}),
+        ...(finalToolSummary ? { toolSummary: finalToolSummary } : {}),
       };
     },
     dispose() {

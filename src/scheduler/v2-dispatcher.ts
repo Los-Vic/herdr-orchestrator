@@ -8,6 +8,7 @@ import {
   type RoleSpec,
   type ThinkingLevel,
   getOverlaysStorageDir,
+  resolveEffectiveInprocExtensions,
   resolveRoleModel,
 } from "../config.ts";
 import {
@@ -26,6 +27,7 @@ import type { WorkerReportStatus } from "../report.ts";
 import {
   type InprocSessionFactory,
   type InprocSessionHandle,
+  type InprocToolSummary,
   type InprocUsageSnapshot,
   createNativePiInprocSession,
 } from "../runtime/inproc-runner.ts";
@@ -105,6 +107,7 @@ interface ExecutedV2NodeData {
   overlay?: CowOverlay;
   modifiedFiles?: string[];
   usage?: InprocUsageSnapshot;
+  toolSummary?: InprocToolSummary;
   warmSession?: InprocSessionHandle;
 }
 
@@ -237,6 +240,7 @@ export async function executeV2Dispatch(
   const vcsExec = opts.vcsExec ?? createPiVcsExec(pi);
   const verifyExec = opts.verifyShellExec ?? createDefaultVerifyShellExec(pi, ctx.cwd);
   const overlaysDir = getOverlaysStorageDir(ctx.cwd, config);
+  const runtimeWarnings: string[] = [];
 
   // Assign clean worker labels & validate roles/models upfront
   const roleSeqCount = new Map<string, number>();
@@ -427,6 +431,7 @@ export async function executeV2Dispatch(
         });
         emitProgressUpdate();
         const overlay = node.usesOverlay ? new CowOverlay(node.id, ctx.cwd) : undefined;
+        const inprocExtensions = resolveEffectiveInprocExtensions(config, meta.roleSpec, ctx.cwd);
         const handle = await sessionFactory({
           workerId: node.id,
           roleId: node.role,
@@ -436,7 +441,9 @@ export async function executeV2Dispatch(
           isolation: meta.isolation,
           overlay,
           promptAbs: meta.promptAbs,
+          ...(inprocExtensions.length > 0 ? { inprocExtensions } : {}),
           ctx,
+          onWarning: (w) => runtimeWarnings.push(w),
           onProgress: (prog) => {
             const cur = nodeLiveTel.get(node.id);
             if (cur) {
@@ -499,6 +506,7 @@ export async function executeV2Dispatch(
               overlay,
               modifiedFiles: modifiedInOverlay,
               ...(turnRes.usage ? { usage: turnRes.usage } : {}),
+              ...(turnRes.toolSummary ? { toolSummary: turnRes.toolSummary } : {}),
               ...(keepWarm ? { warmSession: handle } : {}),
             },
           };
@@ -702,6 +710,11 @@ export async function executeV2Dispatch(
                   repairSession = singleWarmItem.result.warmSession;
                 } else {
                   repairOverlay = new CowOverlay(`repair-${attempt}`, ctx.cwd);
+                  const repairInprocExtensions = resolveEffectiveInprocExtensions(
+                    config,
+                    firstWaveNode.meta.roleSpec,
+                    ctx.cwd,
+                  );
                   repairSession = await sessionFactory({
                     workerId: `repair-${attempt}`,
                     roleId: firstWaveNode.role,
@@ -711,7 +724,11 @@ export async function executeV2Dispatch(
                     isolation: "overlay",
                     overlay: repairOverlay,
                     promptAbs: firstWaveNode.meta.promptAbs,
+                    ...(repairInprocExtensions.length > 0
+                      ? { inprocExtensions: repairInprocExtensions }
+                      : {}),
                     ctx,
+                    onWarning: (w) => runtimeWarnings.push(w),
                     onProgress: (prog) => {
                       emitProgressUpdate(
                         `Auto-repair #${attempt}/${maxRepairTurns} (${prog.activity})`,
@@ -836,6 +853,7 @@ export async function executeV2Dispatch(
           ? { modifiedFiles: data.modifiedFiles }
           : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
+        ...(data?.toolSummary ? { toolSummary: data.toolSummary } : {}),
         ...(outcome.report !== undefined ? { report: outcome.report } : {}),
         ...(reportStatus !== undefined ? { reportStatus } : {}),
         ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {}),
@@ -845,6 +863,7 @@ export async function executeV2Dispatch(
       };
     });
 
+    const allWarnings = [...runtimeWarnings, ...dagResult.warnings];
     const extraMeta: Record<string, unknown> = {
       ...(dagResult.changelist ? { changelist: dagResult.changelist } : {}),
       ...(dagResult.bundleId ? { bundleId: dagResult.bundleId } : {}),
@@ -852,7 +871,7 @@ export async function executeV2Dispatch(
         ? { modifiedFiles: Array.from(committedModifiedFiles) }
         : {}),
       ...(committedAddedFiles.size > 0 ? { addedFiles: Array.from(committedAddedFiles) } : {}),
-      ...(dagResult.warnings.length > 0 ? { warnings: dagResult.warnings } : {}),
+      ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
       ...(dagResult.flushError ? { flushError: dagResult.flushError } : {}),
       ...(mergeConflicts.length > 0 ? { conflicts: mergeConflicts } : {}),
       ...(verifySummaries.length > 0 ? { verify: verifySummaries } : {}),

@@ -1177,4 +1177,167 @@ describe("Hybrid smart routing (Strategy A) & inproc structured live telemetry",
       else process.env.HC_TERMINAL_ID = prevHc;
     }
   });
+
+  it("supports inprocExtensions config loading, createInprocExtension context injection, toolSummary friction & full usage passthrough", async () => {
+    const cwd = makeTempDir("herdr-v2-ext-");
+    const agentDir = makeTempDir("herdr-v2-ext-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "t88";
+
+    try {
+      const extA = path.join(cwd, "ext-a.mjs");
+      const extB = path.join(cwd, "ext-b.mjs");
+      fs.writeFileSync(
+        extA,
+        `export function createInprocExtension(workerCtx) {
+           return function extAFactory(pi) {
+             pi.__capturedCtx = workerCtx;
+           };
+         }\n`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        extB,
+        `export default function extBFactory(pi) {
+           pi.__defaultLoaded = true;
+         }\n`,
+        "utf8",
+      );
+
+      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwd, ".pi", "harness.json"),
+        JSON.stringify({
+          inprocExtensions: ["./ext-a.mjs"],
+          roles: {
+            scout: {
+              inprocExtensions: ["./ext-b.mjs", "./ext-a.mjs"],
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      const { loadHarnessConfig, resolveEffectiveInprocExtensions } = await import(
+        "../src/config.ts"
+      );
+      const { loadInprocExtensionFactories, normalizeInprocErrorKey } = await import(
+        "../src/runtime/inproc-runner.ts"
+      );
+
+      const cfg = loadHarnessConfig(cwd);
+      assert.deepEqual(cfg.inprocExtensions, ["./ext-a.mjs"]);
+      const effective = resolveEffectiveInprocExtensions(cfg, cfg.roles.scout, cwd);
+      assert.equal(effective.length, 2);
+      assert.equal(path.normalize(effective[0]), path.normalize(extA));
+      assert.equal(path.normalize(effective[1]), path.normalize(extB));
+
+      const missingPath = path.join(cwd, "does-not-exist.mjs");
+      const loaded = await loadInprocExtensionFactories([...effective, missingPath], {
+        workerId: "w1",
+        role: "implementer",
+        writable: true,
+        isolation: "overlay",
+        cwd,
+      });
+      assert.equal(loaded.factories.length, 2);
+      assert.equal(loaded.warnings.length, 1);
+      assert.match(loaded.warnings[0], /does-not-exist\.mjs/);
+
+      const fakePi: Record<string, unknown> = {};
+      loaded.factories[0](fakePi as any);
+      loaded.factories[1](fakePi as any);
+      assert.deepEqual(fakePi.__capturedCtx, {
+        workerId: "w1",
+        role: "implementer",
+        writable: true,
+        isolation: "overlay",
+        cwd,
+      });
+      assert.equal(fakePi.__defaultLoaded, true);
+
+      assert.equal(
+        normalizeInprocErrorKey("read", "ENOENT: no such file E:\\Repo\\Foo.cs:123"),
+        "read:ENOENT: no such file <path>",
+      );
+
+      // Verify v2-dispatcher forwards inprocExtensions, usage.totalTokens/cacheHitPct & toolSummary
+      let receivedExtensions: readonly string[] | undefined;
+      let dispatchTool: any;
+      const { default: registerOrchestrator } = await import("../src/index.ts");
+      registerOrchestrator(
+        {
+          on: () => {},
+          registerTool: (tool: any) => {
+            if (tool.name === "herdr_dispatch") dispatchTool = tool;
+          },
+          registerCommand: () => {},
+          registerFlag: () => {},
+          getFlag: () => undefined,
+          getThinkingLevel: () => "medium",
+          exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+        } as any,
+        {
+          inprocSessionFactory: async (params: any) => {
+            receivedExtensions = params.inprocExtensions;
+            params.onWarning?.("test warning");
+            return {
+              runTurn: async () => ({
+                report: "done",
+                reportStatus: "done",
+                deliveredVia: "herdr_report",
+                turns: 3,
+                usage: {
+                  cost: 0.25,
+                  contextPercent: 12,
+                  contextTokens: 12000,
+                  contextWindow: 100000,
+                  outputTokens: 800,
+                  totalTokens: 15000,
+                  cacheHitPct: 82,
+                  tokPerSec: 120,
+                },
+                toolSummary: {
+                  calls: 7,
+                  errors: 3,
+                  friction: [
+                    { key: "bash:KeyError: 'foo'", tool: "bash", count: 3, sample: "KeyError: 'foo'" },
+                  ],
+                },
+              }),
+              dispose: () => {},
+            };
+          },
+        },
+      );
+
+      const res = await dispatchTool.execute(
+        "ext-1",
+        { role: "scout", task: "audit", runtime: "inproc", wait: true },
+        undefined,
+        undefined,
+        {
+          cwd,
+          hasUI: true,
+          model: { provider: "google-vertex", id: "gemini-4-carbon" },
+          ui: { setStatus: () => {}, notify: () => {}, select: async () => undefined },
+        },
+      );
+      assert.deepEqual(receivedExtensions, effective);
+      assert.equal(res.details.usage.totalTokens, 15000);
+      assert.equal(res.details.usage.cacheHitPct, 82);
+      assert.equal(res.details.toolSummary.calls, 7);
+      assert.equal(res.details.toolSummary.errors, 3);
+      assert.equal(res.details.toolSummary.friction.length, 1);
+      assert.equal(res.details.toolSummary.friction[0].count, 3);
+      assert.deepEqual(res.details.warnings, ["test warning"]);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
 });

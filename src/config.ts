@@ -79,6 +79,7 @@ export interface RoleSpec {
   isolation?: IsolationMode;
   verify?: string[];
   maxRepairTurns?: number;
+  inprocExtensions?: string[];
 }
 
 export const BUILTIN_ROLES: Readonly<Record<string, RoleSpec>> = Object.freeze({
@@ -165,6 +166,7 @@ export function cloneRoleSpec(spec: RoleSpec): RoleSpec {
     ...spec,
     tools: spec.tools ? [...spec.tools] : undefined,
     verify: spec.verify ? [...spec.verify] : undefined,
+    inprocExtensions: spec.inprocExtensions ? [...spec.inprocExtensions] : undefined,
   };
 }
 
@@ -194,6 +196,7 @@ export interface HarnessConfig {
   tiers: Record<string, TierSpec>;
   roles: Record<string, RoleSpec>;
   vcs?: VcsConfig;
+  inprocExtensions?: string[];
 }
 
 export interface PartialRoleSpec {
@@ -216,6 +219,7 @@ export interface PartialRoleSpec {
   isolation?: IsolationMode | null;
   verify?: string[] | null;
   maxRepairTurns?: number | null;
+  inprocExtensions?: string[] | null;
 }
 
 export interface RawHarnessFile {
@@ -227,6 +231,7 @@ export interface RawHarnessFile {
     mode?: VcsMode;
     perforce?: Partial<PerforceVcsConfig>;
   };
+  inprocExtensions?: string[] | null;
 }
 
 export function getAgentDir(): string {
@@ -500,6 +505,20 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
     }
   }
 
+  if (layer.inprocExtensions === null) {
+    delete target.inprocExtensions;
+  } else if (Array.isArray(layer.inprocExtensions)) {
+    const cleaned = Array.from(
+      new Set(
+        layer.inprocExtensions
+          .filter((p): p is string => typeof p === "string")
+          .map((p) => p.trim())
+          .filter(Boolean),
+      ),
+    );
+    target.inprocExtensions = cleaned.length > 0 ? cleaned : undefined;
+  }
+
   if (layer.roles) {
     for (const [roleId, spec] of Object.entries(layer.roles)) {
       if (spec === null) {
@@ -641,6 +660,23 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         maxRepairTurns = prev?.maxRepairTurns;
       }
 
+      let inprocExtensions: string[] | undefined;
+      if (spec.inprocExtensions === null) {
+        inprocExtensions = undefined;
+      } else if (Array.isArray(spec.inprocExtensions)) {
+        const cleaned = Array.from(
+          new Set(
+            spec.inprocExtensions
+              .filter((p): p is string => typeof p === "string")
+              .map((p) => p.trim())
+              .filter(Boolean),
+          ),
+        );
+        inprocExtensions = cleaned.length > 0 ? cleaned : undefined;
+      } else {
+        inprocExtensions = prev?.inprocExtensions ? [...prev.inprocExtensions] : undefined;
+      }
+
       target.roles[roleId] = {
         description,
         tier,
@@ -661,6 +697,7 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
         ...(isolation !== undefined ? { isolation } : {}),
         ...(verify !== undefined ? { verify } : {}),
         ...(maxRepairTurns !== undefined ? { maxRepairTurns } : {}),
+        ...(inprocExtensions !== undefined ? { inprocExtensions } : {}),
       };
     }
   }
@@ -1005,4 +1042,31 @@ export function saveTierToConfig(
   raw.tiers = { ...(raw.tiers ?? {}), [name]: spec };
   writeRawHarnessFile(filePath, raw);
   return filePath;
+}
+
+export function resolveEffectiveInprocExtensions(
+  config: HarnessConfig,
+  roleSpec: RoleSpec,
+  cwd: string,
+): string[] {
+  const combined = [
+    ...(config.inprocExtensions ?? []),
+    ...(roleSpec.inprocExtensions ?? []),
+  ];
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const raw of combined) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const expanded =
+      trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+    const abs = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(cwd, expanded);
+    const dedupKey = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    resolved.push(abs);
+  }
+  return resolved;
 }
