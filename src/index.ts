@@ -19,6 +19,7 @@ import {
   getReportsStorageDir,
   getTaskStorageDir,
   loadHarnessConfig,
+  loadHarnessConfigCached,
   pruneTaskStorageDir,
   resolveRoleModel,
 } from "./config.ts";
@@ -42,7 +43,7 @@ import {
   isForeignOwnedTerminal,
   listChildTerminals,
   readTerminalOutput,
-  reapFinishedWorkers,
+  reapFinishedWorkersWithRemaining,
 } from "./herdr-cli.ts";
 import { listOverlayBundles } from "./isolation/bundle-store.ts";
 import {
@@ -63,6 +64,7 @@ import {
   applySavedOverlayBundle,
   executeV2Dispatch,
 } from "./scheduler/v2-dispatcher.ts";
+import { hasPerforceWorkspaceHint } from "./vcs/detector.ts";
 import type { VcsExecFn } from "./vcs/types.ts";
 
 const TERMINAL_NAME_RE = /^[a-z0-9_-]{1,32}$/;
@@ -499,6 +501,7 @@ export default function herdrOrchestrator(
   const currentRole = detectCurrentRole();
 
   let hasKnownChildren = false;
+  let activeInprocWriters = 0;
   let reapedInCurrentTurn = false;
   let sessionGeneration = 0;
   let deferredReapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -522,7 +525,7 @@ export default function herdrOrchestrator(
     }
     let cfg: HarnessConfig;
     try {
-      cfg = loadHarnessConfig(cwd);
+      cfg = loadHarnessConfigCached(cwd);
     } catch {
       currentTurnDelegationState = null;
       return null;
@@ -541,6 +544,7 @@ export default function herdrOrchestrator(
 
   registerOrchestratorGuards(pi, currentRole, {
     hasMaybeActiveChildren: () => hasKnownChildren || inFlightAddresses.size > 0,
+    hasActiveInprocWriter: () => activeInprocWriters > 0,
     getDelegationState: () => currentTurnDelegationState,
   });
 
@@ -567,6 +571,7 @@ export default function herdrOrchestrator(
     lastSwitchedTierId = null;
     lastKnownModel = null;
     currentTurnDelegationState = null;
+    activeInprocWriters = 0;
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
@@ -582,6 +587,7 @@ export default function herdrOrchestrator(
     lastSwitchedTierId = null;
     lastKnownModel = ctx.model ?? null;
     currentTurnDelegationState = null;
+    activeInprocWriters = 0;
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
@@ -725,7 +731,7 @@ export default function herdrOrchestrator(
       const arg = (rawArgs?.trim().toLowerCase() ?? "") || "status";
       let cfg: HarnessConfig;
       try {
-        cfg = loadHarnessConfig(ctx.cwd);
+        cfg = loadHarnessConfigCached(ctx.cwd);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         ctx.ui.notify(`/delegate: 配置加载失败 — ${msg}`, "error");
@@ -872,7 +878,7 @@ export default function herdrOrchestrator(
       }
       let autoCloseOnDone = true;
       try {
-        autoCloseOnDone = loadHarnessConfig(ctx.cwd).layout.autoCloseOnDone;
+        autoCloseOnDone = loadHarnessConfigCached(ctx.cwd).layout.autoCloseOnDone;
       } catch {
         autoCloseOnDone = true;
       }
@@ -883,13 +889,17 @@ export default function herdrOrchestrator(
       }
 
       const nowMs = Date.now();
-      await reapFinishedWorkers(pi, parentAddress, autoCloseOnDone, {
-        excludeAddresses,
-        minTurnByAddress,
-        idleSinceByAddress,
-        nowMs,
-      });
-      const remaining = await listChildTerminals(pi, parentAddress, true);
+      const { remaining } = await reapFinishedWorkersWithRemaining(
+        pi,
+        parentAddress,
+        autoCloseOnDone,
+        {
+          excludeAddresses,
+          minTurnByAddress,
+          idleSinceByAddress,
+          nowMs,
+        },
+      );
       const liveAddresses = new Set(
         remaining.filter((c) => c.state === "live").map((c) => c.address),
       );
@@ -980,9 +990,9 @@ export default function herdrOrchestrator(
     name: "herdr_dispatch",
     label: "Herdr Dispatch",
     description:
-      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) via the dual-mode engine (defaults to fast in-process `inproc` sessions with CoW Overlay 3-way merge for `wait: true`, batch, DAG, or `verify` runs; supports Herdr `pty` split panes on demand), handling placement, model tier/inheritance resolution, long-task file staging, and inline report collection automatically.",
+      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) via the hybrid runtime engine: automatically runs in-process `inproc` + CoW Overlay 3-way merge for DAG/`nodes`, `verify`, `overlay`, `changelist`, Perforce sync write tasks, parallel singleton write tasks, `runtime: \"inproc\"`, or when `$HC_TERMINAL_ID` is absent; uses Herdr `pty` split panes for regular single-role/async dispatches inside Herdr terminals, handling placement, model tier/inheritance resolution, long-task file staging, and inline report collection automatically.",
     promptSnippet:
-      "Dispatch or reuse a sub-agent role via dual-mode engine (inproc + CoW Overlay by default, or Herdr pty split pane on demand)",
+      "Dispatch or reuse a sub-agent role via hybrid engine (inproc + CoW Overlay for DAG/verify/overlay/changelist/P4 sync writes/parallel singletons/no-HC; Herdr pty split panes for regular single/async runs)",
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to sub-agent roles (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) instead of manually constructing hc run or herdr-app split commands.",
       "When the user requests orchestration/delegation/dispatch (e.g. '编排', '派发', '分发', '并行实现', 'orchestrate', 'delegate', 'dispatch') or when the orchestrator delegation lock is active (e.g. on plan/deep tier), do not edit/write project files directly — delegate implementation via herdr_dispatch (implementer or DAG workers + verify).",
@@ -1382,7 +1392,7 @@ export default function herdrOrchestrator(
         ];
       }
 
-      const config = loadHarnessConfig(ctx.cwd);
+      const config = loadHarnessConfigCached(ctx.cwd);
       const parentThinking =
         (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined) ??
         ctx.thinkingLevel;
@@ -1390,19 +1400,20 @@ export default function herdrOrchestrator(
       const inprocAvailable = Boolean(
         options?.inprocSessionFactory || canUseNativeInprocSdk(ctx),
       );
-      const hasExplicitDagOrVerify =
+      const hasStrictV2OnlyFeatures =
         hasNodes ||
         params.changelist !== undefined ||
         (Array.isArray(params.verify) && params.verify.length > 0) ||
         params.isolation === "overlay" ||
         rawItems.some(
           (item) =>
-            Boolean(item.id) ||
             (Array.isArray(item.dependsOn) && item.dependsOn.length > 0) ||
             (Array.isArray(item.verify) && item.verify.length > 0) ||
             item.isolation === "overlay" ||
             /\{\{\s*[A-Za-z0-9_-]+\.report\s*\}\}/.test(item.task),
         );
+      const hasExplicitDagOrVerify =
+        hasStrictV2OnlyFeatures || rawItems.some((item) => Boolean(item.id));
 
       const isBatchMode = hasWorkers || hasNodes;
       const forceSyncForV2 =
@@ -1430,6 +1441,12 @@ export default function herdrOrchestrator(
 
       const anyExplicitInproc = itemRuntimes.includes("inproc");
       const anyExplicitPty = itemRuntimes.includes("pty");
+
+      if (anyExplicitPty && (hasStrictV2OnlyFeatures || anyExplicitInproc)) {
+        throw new Error(
+          '不能将 `runtime: "pty"` 与 `inproc`、`DAG (nodes/dependsOn/{{id.report}})`、`verify`、`isolation: "overlay"` 或 `changelist` 同时混用。请移除 `runtime: "pty"` 以使用进程内 v2 引擎，或移除上述 v2 专属参数。',
+        );
+      }
 
       const writableSingletonRolesSeen = new Set<string>();
       let hasParallelWritableSingletons = false;
@@ -1463,11 +1480,23 @@ export default function herdrOrchestrator(
           return Array.isArray(roleVerify) && roleVerify.length > 0;
         });
 
+      const hasPerforceWritableSync =
+        params.wait !== false &&
+        params.isolation !== "none" &&
+        (config.vcs?.mode === "perforce" ||
+          (config.vcs?.mode !== "git" &&
+            config.vcs?.mode !== "none" &&
+            hasPerforceWorkspaceHint(ctx.cwd))) &&
+        rawItems.some(
+          (item) => Boolean(config.roles[item.role]?.writable) && item.isolation !== "none",
+        );
+
       const useV2InprocEngine =
         inprocAvailable &&
         !anyExplicitPty &&
         (hasExplicitDagOrVerify ||
           hasRoleDefaultVerifyForSync ||
+          hasPerforceWritableSync ||
           anyExplicitInproc ||
           hasParallelWritableSingletons ||
           !hasHerdrPty);
@@ -1499,25 +1528,31 @@ export default function herdrOrchestrator(
           };
         });
 
-        return await executeV2Dispatch({
-          pi,
-          ctx,
-          config,
-          parentThinking,
-          nodes: v2Nodes,
-          isSingleMode: !isBatchMode,
-          batchTitle: sanitizeTaskTitle(params.title),
-          changelist: params.changelist,
-          batchVerify: params.verify,
-          maxRepairTurns: params.maxRepairTurns,
-          maxConcurrency: params.maxConcurrency,
-          waitTimeoutSec,
-          signal,
-          onUpdate,
-          inprocSessionFactory: options?.inprocSessionFactory,
-          vcsExec: options?.vcsExec,
-          verifyShellExec: options?.verifyShellExec,
-        });
+        const hasWritableNode = v2Nodes.some((n) => Boolean(config.roles[n.role]?.writable));
+        if (hasWritableNode) activeInprocWriters += 1;
+        try {
+          return await executeV2Dispatch({
+            pi,
+            ctx,
+            config,
+            parentThinking,
+            nodes: v2Nodes,
+            isSingleMode: !isBatchMode,
+            batchTitle: sanitizeTaskTitle(params.title),
+            changelist: params.changelist,
+            batchVerify: params.verify,
+            maxRepairTurns: params.maxRepairTurns,
+            maxConcurrency: params.maxConcurrency,
+            waitTimeoutSec,
+            signal,
+            onUpdate,
+            inprocSessionFactory: options?.inprocSessionFactory,
+            vcsExec: options?.vcsExec,
+            verifyShellExec: options?.verifyShellExec,
+          });
+        } finally {
+          if (hasWritableNode) activeInprocWriters = Math.max(0, activeInprocWriters - 1);
+        }
       }
 
       const parentAddress = process.env.HC_TERMINAL_ID;
@@ -1877,12 +1912,26 @@ export default function herdrOrchestrator(
                 // Non-fatal label update failure on reused terminal
               }
             }
+            let effectiveInitialTurn = existing.turn;
             if (item.continueSession === false) {
               await pi.exec("hc", ["send", existing.address, "--", "/new"], {
                 cwd: ctx.cwd,
                 timeout: 10000,
                 signal,
               });
+              let resetTurn = 0;
+              for (let attempt = 0; attempt < 3; attempt++) {
+                if (attempt > 0) {
+                  await new Promise((resolve) => setTimeout(resolve, 50));
+                }
+                const detail = await getTerminal(pi, existing.address, 2000);
+                if (detail && detail.turn < existing.turn) {
+                  resetTurn = detail.turn;
+                  break;
+                }
+              }
+              effectiveInitialTurn = resetTurn;
+              registerInFlight(existing.address, effectiveInitialTurn);
             }
             const sendRes = await pi.exec("hc", ["send", existing.address, "--", messageToSend], {
               cwd: ctx.cwd,
@@ -1904,7 +1953,7 @@ export default function herdrOrchestrator(
               model: item.expectedModel,
               layout,
               taskFile,
-              initialTurn: existing.turn,
+              initialTurn: effectiveInitialTurn,
               dispatchedAt,
               waitTimeoutDefault: item.roleSpec.waitTimeout ?? config.layout.defaultWaitTimeout,
               nameIgnoredWarning: item.nameIgnoredWarning,
@@ -2647,14 +2696,14 @@ export default function herdrOrchestrator(
       const targetArg = parts[1];
 
       if (action === "bundles") {
-        const cfg = loadHarnessConfig(ctx.cwd);
+        const cfg = loadHarnessConfigCached(ctx.cwd);
         const overlaysDir = getOverlaysStorageDir(ctx.cwd, cfg);
-        const bundles = listOverlayBundles(overlaysDir);
+        const bundles = listOverlayBundles(overlaysDir, { limit: 15 });
         if (bundles.length === 0) {
           ctx.ui.notify("当前工作区没有保存的 CoW Overlay 恢复包。", "info");
           return;
         }
-        const lines = bundles.slice(0, 15).map((b) => {
+        const lines = bundles.map((b) => {
           const clPart = b.changelist ? ` CL#${b.changelist}` : "";
           const titlePart = b.title ? ` "${b.title}"` : "";
           const errPart = b.lastError ? ` — ${b.lastError}` : "";
@@ -2665,13 +2714,17 @@ export default function herdrOrchestrator(
       }
 
       if (action === "apply") {
-        const cfg = loadHarnessConfig(ctx.cwd);
+        const cfg = loadHarnessConfigCached(ctx.cwd);
         const overlaysDir = getOverlaysStorageDir(ctx.cwd, cfg);
-        let bundleId = targetArg?.trim();
+        const applyArgs = parts.slice(1);
+        const forceApply = applyArgs.some((a) => a === "--force");
+        const positionalArgs = applyArgs.filter((a) => a !== "--force");
+        let bundleId = positionalArgs[0]?.trim();
         if (!bundleId) {
-          const latestPending = listOverlayBundles(overlaysDir).find(
-            (b) => b.status === "pending",
-          );
+          const latestPending = listOverlayBundles(overlaysDir, {
+            limit: 1,
+            status: "pending",
+          })[0];
           if (!latestPending) {
             ctx.ui.notify(
               "没有待应用的 pending 恢复包（可通过 /workers bundles 查看并指定 bundleId）。",
@@ -2681,13 +2734,14 @@ export default function herdrOrchestrator(
           }
           bundleId = latestPending.bundleId;
         }
-        const clOverride = parts[2]?.trim();
+        const clOverride = positionalArgs[1]?.trim();
         const res = await applySavedOverlayBundle({
           pi,
           cwd: ctx.cwd,
           config: cfg,
           bundleId,
           changelistOverride: clOverride,
+          force: forceApply || undefined,
           vcsExec: options?.vcsExec,
         });
         if (!res.ok) {
@@ -2698,14 +2752,17 @@ export default function herdrOrchestrator(
           return;
         }
         const clMsg = res.vcsResult?.changelist ? ` (P4 CL #${res.vcsResult.changelist})` : "";
-        const totalChanged =
-          (res.vcsResult?.modifiedFiles.length ?? 0) + (res.vcsResult?.addedFiles.length ?? 0);
+        const modifiedCount = res.vcsResult?.modifiedFiles.length ?? 0;
+        const addedCount = res.vcsResult?.addedFiles.length ?? 0;
+        const deletedCount = res.vcsResult?.deletedFiles?.length ?? 0;
+        const totalChanged = modifiedCount + addedCount + deletedCount;
+        const deletedPart = deletedCount > 0 ? `（含删除 ${deletedCount} 个）` : "";
         const warnSuffix =
           res.vcsResult && res.vcsResult.warnings.length > 0
             ? `\n提示: ${res.vcsResult.warnings.join(" | ")}`
             : "";
         ctx.ui.notify(
-          `已成功应用恢复包 ${res.bundleId}${clMsg}，共写入 ${totalChanged} 个文件。${warnSuffix}`,
+          `已成功应用恢复包 ${res.bundleId}${clMsg}，共处理 ${totalChanged} 个文件${deletedPart}。${warnSuffix}`,
           "info",
         );
         return;
@@ -2750,7 +2807,7 @@ export default function herdrOrchestrator(
         });
 
         try {
-          const cfg = loadHarnessConfig(ctx.cwd);
+          const cfg = loadHarnessConfigCached(ctx.cwd);
           pruneTaskStorageDir(getTaskStorageDir(ctx.cwd, cfg), cfg.layout.maxTaskFiles ?? 60);
         } catch {
           // Ignore non-fatal storage GC errors

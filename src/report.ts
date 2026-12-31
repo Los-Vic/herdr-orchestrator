@@ -139,17 +139,41 @@ export function resolveCliToolsArg(tools: readonly string[] | undefined): string
   const cleaned = tools.map((t) => t.trim()).filter(Boolean);
   if (cleaned.length === 0) return undefined;
 
-  const explicitlyExcluded = cleaned.includes(`-${SUBAGENT_REPORT_TOOL_NAME}`);
   const hasExplicitAllowlist = cleaned.some((t) => !t.startsWith("+") && !t.startsWith("-"));
-
-  if (
-    hasExplicitAllowlist &&
-    !explicitlyExcluded &&
-    !cleaned.includes(SUBAGENT_REPORT_TOOL_NAME)
-  ) {
-    return [...cleaned, SUBAGENT_REPORT_TOOL_NAME].join(",");
+  if (!hasExplicitAllowlist) {
+    return cleaned.join(",");
   }
-  return cleaned.join(",");
+
+  const excluded = new Set<string>();
+  const added: string[] = [];
+  const base: string[] = [];
+
+  for (const entry of cleaned) {
+    if (entry.startsWith("-")) {
+      const name = entry.slice(1).trim();
+      if (name) excluded.add(name);
+    } else if (entry.startsWith("+")) {
+      const name = entry.slice(1).trim();
+      if (name) added.push(name);
+    } else {
+      base.push(entry);
+    }
+  }
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const name of [...base, ...added]) {
+    if (!excluded.has(name) && !seen.has(name)) {
+      seen.add(name);
+      result.push(name);
+    }
+  }
+
+  if (!excluded.has(SUBAGENT_REPORT_TOOL_NAME) && !seen.has(SUBAGENT_REPORT_TOOL_NAME)) {
+    result.push(SUBAGENT_REPORT_TOOL_NAME);
+  }
+
+  return result.length > 0 ? result.join(",") : undefined;
 }
 
 export function registerSubagentReportTool(pi: ExtensionAPI, currentRole: string): void {

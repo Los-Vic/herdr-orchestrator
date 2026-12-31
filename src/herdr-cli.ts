@@ -443,15 +443,15 @@ function isOwnedChildTerminal(detail: TerminalDetail | null, parentAddress: stri
   );
 }
 
-export async function reapFinishedWorkers(
+export async function reapFinishedWorkersWithRemaining(
   pi: ExtensionAPI,
   parentAddress: string,
   autoCloseOnDone: boolean,
   options?: ReapWorkersOptions,
-): Promise<string[]> {
+): Promise<{ reaped: string[]; remaining: TerminalDetail[] }> {
   return runWithLayoutLock(async () => {
     const children = await listChildTerminals(pi, parentAddress, true);
-    if (children.length === 0) return [];
+    if (children.length === 0) return { reaped: [], remaining: [] };
 
     const targets = children.filter((c) => {
       if (options?.excludeAddresses?.has(c.address)) return false;
@@ -461,11 +461,12 @@ export async function reapFinishedWorkers(
         nowMs: options?.nowMs,
       });
     });
-    if (targets.length === 0) return [];
+    if (targets.length === 0) return { reaped: [], remaining: children };
 
     const focusStatus = await getWindowFocusStatus(pi);
     const tabCtx = await getTabPaneContext(pi, parentAddress);
     const closedPaneIds = new Set<string>();
+    const closedAddresses = new Set<string>();
     const reaped: string[] = [];
 
     for (const c of targets) {
@@ -473,6 +474,7 @@ export async function reapFinishedWorkers(
       if (paneId) closedPaneIds.add(paneId);
       await closeWorkerTerminal(pi, c, paneId);
       options?.idleSinceByAddress?.delete(c.address);
+      closedAddresses.add(c.address);
       reaped.push(c.name ?? c.address);
     }
 
@@ -481,8 +483,26 @@ export async function reapFinishedWorkers(
         timeout: 2000,
       });
     }
-    return reaped;
+    return {
+      reaped,
+      remaining: children.filter((c) => !closedAddresses.has(c.address)),
+    };
   });
+}
+
+export async function reapFinishedWorkers(
+  pi: ExtensionAPI,
+  parentAddress: string,
+  autoCloseOnDone: boolean,
+  options?: ReapWorkersOptions,
+): Promise<string[]> {
+  const { reaped } = await reapFinishedWorkersWithRemaining(
+    pi,
+    parentAddress,
+    autoCloseOnDone,
+    options,
+  );
+  return reaped;
 }
 
 export async function attachSplitLayout(
@@ -536,6 +556,12 @@ export async function attachSplitLayout(
     // Proactively reclaim exited zombie panes and (when autoCloseOnDone) already-finished child panes
     // so new split workers never stack below stale completed panes.
     if (tabCtx.siblingPanes.length > 0) {
+      const candidateSiblings = tabCtx.siblingPanes.filter(
+        (sib) => sib.terminal !== childAddress && !options?.excludeAddresses?.has(sib.terminal),
+      );
+      if (candidateSiblings.length > 0) {
+        await Promise.all(candidateSiblings.map((sib) => loadSiblingDetail(sib.terminal)));
+      }
       let reclaimedFinished = false;
       for (const sib of tabCtx.siblingPanes) {
         if (sib.terminal === childAddress || options?.excludeAddresses?.has(sib.terminal)) {

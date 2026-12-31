@@ -4,11 +4,13 @@ import {
   type ConfigScope,
   type HarnessConfig,
   type HarnessConfigWithSources,
+  type IsolationMode,
   type ParentModelRef,
   type PartialRoleSpec,
   type PlacementMode,
   type RoleSpec,
   type ThinkingLevel,
+  type WorkerRuntimeMode,
   VALID_THINKING,
   cloneBuiltinRoles,
   cloneRoleSpec,
@@ -154,6 +156,9 @@ export function formatRoleDetail(
     `tools: ${spec.tools && spec.tools.length > 0 ? spec.tools.join(", ") : "(默认全部工具)"}`,
     ...(spec.verify && spec.verify.length > 0 ? [`verify: ${spec.verify.join(" && ")}`] : []),
     ...(spec.maxRepairTurns !== undefined ? [`maxRepairTurns: ${spec.maxRepairTurns}`] : []),
+    ...(spec.inprocExtensions && spec.inprocExtensions.length > 0
+      ? [`inprocExtensions: ${spec.inprocExtensions.join(", ")}`]
+      : []),
     `maxTurnsHint: ${spec.maxTurnsHint ?? "(不限制)"}`,
     `waitTimeout: ${spec.waitTimeout !== undefined ? `${spec.waitTimeout}s` : `(默认 ${loaded.config.layout.defaultWaitTimeout}s)`}`,
     `autoCloseOnDone: ${spec.autoCloseOnDone !== undefined ? String(spec.autoCloseOnDone) : `(沿用全局 ${loaded.config.layout.autoCloseOnDone})`}`,
@@ -585,6 +590,11 @@ async function handleEditRole(
     const labelPrompt = `提示词文件 (prompt): ${draft.prompt ?? "(无)"}`;
     const labelGit = `允许 git 提交 (allowGitCommit): ${Boolean(draft.allowGitCommit)}`;
     const labelNested = `允许嵌套派发 (allowNestedDispatch): ${Boolean(draft.allowNestedDispatch)}`;
+    const labelRuntime = `运行引擎 (runtime): ${draft.runtime ?? "auto"}`;
+    const labelIsolation = `写入隔离 (isolation): ${draft.isolation ?? (draft.writable ? "overlay" : "none")}`;
+    const labelVerify = `验证门禁 (verify): ${draft.verify && draft.verify.length > 0 ? draft.verify.join(" && ") : "(无)"}`;
+    const labelMaxRepair = `修复重试轮数 (maxRepairTurns): ${draft.maxRepairTurns !== undefined ? draft.maxRepairTurns : "(默认 2)"}`;
+    const labelInprocExt = `进程内扩展 (inprocExtensions): ${draft.inprocExtensions && draft.inprocExtensions.length > 0 ? draft.inprocExtensions.join(", ") : "(无)"}`;
     const labelCancel = "取消";
 
     const choice = await ctx.ui.select(`编辑角色 "${roleId}" [${scope}]`, [
@@ -604,6 +614,11 @@ async function handleEditRole(
       labelPrompt,
       labelGit,
       labelNested,
+      labelRuntime,
+      labelIsolation,
+      labelVerify,
+      labelMaxRepair,
+      labelInprocExt,
       labelCancel,
     ]);
 
@@ -774,6 +789,91 @@ async function handleEditRole(
         const flag = val === "true";
         draft.allowNestedDispatch = flag;
         dirty.allowNestedDispatch = flag;
+      }
+    } else if (choice === labelRuntime) {
+      const optDefault = "沿用默认 (auto)";
+      const val = await ctx.ui.select(`为 "${roleId}" 选择运行引擎 (runtime):`, [
+        optDefault,
+        "auto",
+        "inproc",
+        "pty",
+      ]);
+      if (val) {
+        if (val === optDefault) {
+          draft.runtime = undefined;
+          dirty.runtime = null;
+        } else {
+          draft.runtime = val as WorkerRuntimeMode;
+          dirty.runtime = val as WorkerRuntimeMode;
+        }
+      }
+    } else if (choice === labelIsolation) {
+      const optDefault = "沿用默认";
+      const val = await ctx.ui.select(`为 "${roleId}" 选择写入隔离 (isolation):`, [
+        optDefault,
+        "overlay",
+        "none",
+      ]);
+      if (val) {
+        if (val === optDefault) {
+          draft.isolation = undefined;
+          dirty.isolation = null;
+        } else {
+          draft.isolation = val as IsolationMode;
+          dirty.isolation = val as IsolationMode;
+        }
+      }
+    } else if (choice === labelVerify) {
+      const val = await ctx.ui.input(
+        "输入验证门禁命令（多个命令用 ;; 或换行分隔，留空清空）:",
+        draft.verify && draft.verify.length > 0 ? draft.verify.join(" ;; ") : "",
+      );
+      if (val !== undefined) {
+        const cmds = val
+          .split(/;;|\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (cmds.length === 0) {
+          draft.verify = undefined;
+          dirty.verify = null;
+        } else {
+          draft.verify = cmds;
+          dirty.verify = cmds;
+        }
+      }
+    } else if (choice === labelMaxRepair) {
+      const val = await ctx.ui.input(
+        "输入验证失败自动修复重试轮数 maxRepairTurns（>= 0 的整数，0 表示不自动修复，留空恢复默认）:",
+        draft.maxRepairTurns !== undefined ? String(draft.maxRepairTurns) : "",
+      );
+      if (val !== undefined) {
+        const parsed = parseOptionalInt(val, 0);
+        if (parsed === "invalid") {
+          ctx.ui.notify("maxRepairTurns 须为 >= 0 的整数。", "warning");
+        } else {
+          draft.maxRepairTurns = parsed ?? undefined;
+          dirty.maxRepairTurns = parsed;
+        }
+      }
+    } else if (choice === labelInprocExt) {
+      const val = await ctx.ui.input(
+        "输入进程内扩展路径列表（逗号分隔，留空清空）:",
+        draft.inprocExtensions && draft.inprocExtensions.length > 0
+          ? draft.inprocExtensions.join(", ")
+          : "",
+      );
+      if (val !== undefined) {
+        const exts = val
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (exts.length === 0) {
+          draft.inprocExtensions = undefined;
+          dirty.inprocExtensions = null;
+        } else {
+          draft.inprocExtensions = exts;
+          dirty.inprocExtensions = exts;
+        }
       }
     }
   }

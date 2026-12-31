@@ -112,16 +112,20 @@ function hasAncestorFileOrDir(startDir: string, targetNames: readonly string[]):
   }
 }
 
+export function hasPerforceWorkspaceHint(cwd: string): boolean {
+  const p4ConfigName = process.env.P4CONFIG?.trim() || ".p4config";
+  return (
+    Boolean(process.env.P4CLIENT?.trim()) ||
+    hasAncestorFileOrDir(path.resolve(cwd), [p4ConfigName, ".p4config", "p4config.txt"]) !== null
+  );
+}
+
 async function probePerforce(
   exec: VcsExecFn,
   cwd: string,
   explicit: boolean,
 ): Promise<DetectedVcsInfo | null> {
-  const p4ConfigName = process.env.P4CONFIG?.trim() || ".p4config";
-  const hasHint =
-    explicit ||
-    Boolean(process.env.P4CLIENT?.trim()) ||
-    hasAncestorFileOrDir(cwd, [p4ConfigName, ".p4config", "p4config.txt"]) !== null;
+  const hasHint = explicit || hasPerforceWorkspaceHint(cwd);
 
   const gitMarkerRoot = hasAncestorFileOrDir(cwd, [".git"]);
   // Avoid probing `p4 info` on every plain Git repo when no P4 hint exists

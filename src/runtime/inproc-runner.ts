@@ -292,10 +292,45 @@ export async function loadInprocExtensionFactories(
   return { factories, warnings };
 }
 
+const PROMPT_FILE_CACHE_MAX = 64;
+const promptFileCache = new Map<string, { mtimeMs: number; content: string }>();
+
+function readPromptFileCached(promptAbs: string): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(promptAbs);
+  } catch {
+    return null;
+  }
+  const cacheKey = process.platform === "win32" ? promptAbs.toLowerCase() : promptAbs;
+  const cached = promptFileCache.get(cacheKey);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached.content;
+  }
+  const content = fs.readFileSync(promptAbs, "utf8");
+  if (promptFileCache.size >= PROMPT_FILE_CACHE_MAX) {
+    const oldestKey = promptFileCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      promptFileCache.delete(oldestKey);
+    }
+  }
+  promptFileCache.set(cacheKey, { mtimeMs: stat.mtimeMs, content });
+  return content;
+}
+
 function summarizeToolActivity(toolName: string, args: unknown): string {
   const obj = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
   if ((toolName === "read" || toolName === "edit" || toolName === "write") && typeof obj.path === "string") {
     return `${toolName} ${path.basename(obj.path)}`;
+  }
+  if (toolName === "fs_ops" && typeof obj.action === "string" && typeof obj.path === "string") {
+    const action = obj.action.trim().toLowerCase();
+    const srcBase = path.basename(obj.path.trim().replace(/^@/, ""));
+    if (action === "move" && typeof obj.destinationPath === "string") {
+      const dstBase = path.basename(obj.destinationPath.trim().replace(/^@/, ""));
+      return `move ${srcBase}->${dstBase}`;
+    }
+    return `${action} ${srcBase}`;
   }
   if (toolName === "grep" && typeof obj.pattern === "string") {
     const pat = obj.pattern.length > 24 ? `${obj.pattern.slice(0, 24)}…` : obj.pattern;
@@ -339,7 +374,7 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(re, process.platform === "win32" ? "i" : "");
 }
 
-function wrapFindToolForOverlay(
+export function wrapFindToolForOverlay(
   baseFindDef: piSdk.ToolDefinition<any, any>,
   cwd: string,
   overlay: CowOverlay,
@@ -347,11 +382,48 @@ function wrapFindToolForOverlay(
   return {
     ...baseFindDef,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const baseRes = await baseFindDef.execute(toolCallId, params, signal, onUpdate, ctx);
-      const addedEntries = overlay.getEntries().filter((e) => e.baseBuffer === null);
-      if (addedEntries.length === 0) return baseRes;
+      const cleanPathArg =
+        typeof params?.path === "string" ? params.path.trim().replace(/^@/, "") : "";
+      const searchRoot = cleanPathArg ? path.resolve(cwd, cleanPathArg) : cwd;
 
-      const searchRoot = params?.path ? path.resolve(cwd, String(params.path)) : cwd;
+      if (overlay.hasDeletedFile(searchRoot)) {
+        throw new Error(`Path not found: ${searchRoot}`);
+      }
+
+      const existsInOverlay =
+        overlay.hasFile(searchRoot) ||
+        overlay.hasVirtualDir(searchRoot) ||
+        overlay.getEntries().some((e) => !e.deleted && isInsideWorkspace(searchRoot, e.absPath));
+
+      let baseRes: { content: Array<{ type: "text"; text: string }>; [key: string]: any };
+      try {
+        baseRes = await baseFindDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/path not found|ENOENT/i.test(msg) && existsInOverlay) {
+          baseRes = {
+            content: [{ type: "text" as const, text: "No files found matching pattern" }],
+          };
+        } else {
+          throw err;
+        }
+      }
+
+      const entries = overlay.getEntries();
+      const deletedEntries = entries.filter((e) => e.deleted === true);
+      const addedEntries = entries.filter((e) => !e.deleted && e.baseBuffer === null);
+      if (deletedEntries.length === 0 && addedEntries.length === 0) return baseRes;
+
+      const deletedRelSet = new Set<string>();
+      for (const entry of deletedEntries) {
+        if (!isInsideWorkspace(searchRoot, entry.absPath)) continue;
+        const rel = toPosixRelPath(searchRoot, entry.absPath);
+        if (rel) {
+          deletedRelSet.add(rel);
+          deletedRelSet.add(rel.replace(/\//g, "\\"));
+        }
+      }
+
       const rawPattern = String(params?.pattern ?? "*");
       const hasGlobMeta = /[*?]/.test(rawPattern);
       const matcher = hasGlobMeta ? globToRegExp(rawPattern) : null;
@@ -368,21 +440,23 @@ function wrapFindToolForOverlay(
           extraRelPaths.push(rel);
         }
       }
-      if (extraRelPaths.length === 0) return baseRes;
+
+      if (deletedRelSet.size === 0 && extraRelPaths.length === 0) return baseRes;
 
       const firstBlock = baseRes.content?.[0];
       const origText = firstBlock && firstBlock.type === "text" ? firstBlock.text : "";
-      const existingLines = new Set(
-        origText
-          .split(/\r?\n/)
-          .map((l: string) => l.trim())
-          .filter(Boolean),
-      );
-      const mergedAdd = extraRelPaths.filter((p) => !existingLines.has(p));
-      if (mergedAdd.length === 0) return baseRes;
+      const keptOrigLines =
+        origText === "No files found matching pattern"
+          ? []
+          : origText
+              .split(/\r?\n/)
+              .map((l: string) => l.trim())
+              .filter((l: string) => Boolean(l) && !deletedRelSet.has(l) && !deletedRelSet.has(l.replace(/\//g, "\\")));
 
-      const cleanedOrig = origText === "No files found matching pattern" ? "" : origText.trimEnd();
-      const nextText = [cleanedOrig, ...mergedAdd].filter(Boolean).join("\n");
+      const existingLines = new Set(keptOrigLines);
+      const mergedAdd = extraRelPaths.filter((p) => !existingLines.has(p));
+      const combined = [...keptOrigLines, ...mergedAdd];
+      const nextText = combined.length > 0 ? combined.join("\n") : "No files found matching pattern";
       return {
         ...baseRes,
         content: [{ type: "text" as const, text: nextText }],
@@ -391,7 +465,7 @@ function wrapFindToolForOverlay(
   };
 }
 
-function wrapGrepToolForOverlay(
+export function wrapGrepToolForOverlay(
   baseGrepDef: piSdk.ToolDefinition<any, any>,
   cwd: string,
   overlay: CowOverlay,
@@ -399,7 +473,33 @@ function wrapGrepToolForOverlay(
   return {
     ...baseGrepDef,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const baseRes = await baseGrepDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      const cleanPathArg =
+        typeof params?.path === "string" ? params.path.trim().replace(/^@/, "") : "";
+      const searchRoot = cleanPathArg ? path.resolve(cwd, cleanPathArg) : cwd;
+
+      if (overlay.hasDeletedFile(searchRoot)) {
+        throw new Error(`Path not found: ${searchRoot}`);
+      }
+
+      const existsInOverlay =
+        overlay.hasFile(searchRoot) ||
+        overlay.hasVirtualDir(searchRoot) ||
+        overlay.getEntries().some((e) => !e.deleted && isInsideWorkspace(searchRoot, e.absPath));
+
+      let baseRes: { content: Array<{ type: "text"; text: string }>; [key: string]: any };
+      try {
+        baseRes = await baseGrepDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/path not found|ENOENT/i.test(msg) && existsInOverlay) {
+          baseRes = {
+            content: [{ type: "text" as const, text: "No matches found" }],
+          };
+        } else {
+          throw err;
+        }
+      }
+
       if (overlay.size === 0) return baseRes;
 
       const patternStr = String(params?.pattern ?? "");
@@ -416,7 +516,16 @@ function wrapGrepToolForOverlay(
         return baseRes;
       }
 
-      const searchRoot = params?.path ? path.resolve(cwd, String(params.path)) : cwd;
+      const isSingleFileTarget =
+        overlay.hasFile(searchRoot) ||
+        (() => {
+          try {
+            return fs.statSync(searchRoot).isFile();
+          } catch {
+            return false;
+          }
+        })();
+
       const globMatcher =
         typeof params?.glob === "string" && params.glob.trim()
           ? globToRegExp(params.glob.trim())
@@ -427,17 +536,25 @@ function wrapGrepToolForOverlay(
 
       for (const entry of overlay.getEntries()) {
         if (!isInsideWorkspace(searchRoot, entry.absPath)) continue;
-        const relToCwd = entry.relPath;
-        if (globMatcher && !globMatcher.test(relToCwd) && !globMatcher.test(path.basename(relToCwd))) {
+        const baseName = path.basename(entry.absPath);
+        const displayPath = isSingleFileTarget
+          ? baseName
+          : toPosixRelPath(searchRoot, entry.absPath) || baseName;
+
+        if (globMatcher && !globMatcher.test(displayPath) && !globMatcher.test(baseName)) {
           continue;
         }
-        overlayRelSet.add(relToCwd);
-        overlayRelSet.add(relToCwd.replace(/\//g, "\\"));
+        overlayRelSet.add(displayPath);
+        overlayRelSet.add(displayPath.replace(/\//g, "\\"));
+        overlayRelSet.add(entry.relPath);
+        overlayRelSet.add(entry.relPath.replace(/\//g, "\\"));
 
-        const lines = decodeBufferToText(entry.currentBuffer).split("\n");
-        for (let idx = 0; idx < lines.length; idx++) {
-          if (regex.test(lines[idx])) {
-            overlayMatches.push(`${relToCwd}:${idx + 1}: ${lines[idx]}`);
+        if (!entry.deleted) {
+          const lines = decodeBufferToText(entry.currentBuffer).split("\n");
+          for (let idx = 0; idx < lines.length; idx++) {
+            if (regex.test(lines[idx])) {
+              overlayMatches.push(`${displayPath}:${idx + 1}: ${lines[idx]}`);
+            }
           }
         }
       }
@@ -529,6 +646,62 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
       piSdk.createWriteToolDefinition(cwd, ops ? { operations: ops.write } : undefined),
     );
   }
+  if (overlay && roleSpec.writable && allowedBuiltins.has("write")) {
+    customTools.push({
+      name: "fs_ops",
+      label: "FS Ops",
+      description:
+        "Delete or move/rename files safely inside the CoW Overlay sandbox without touching disk directly.",
+      promptSnippet: "Delete or move/rename a workspace file inside CoW Overlay",
+      parameters: Type.Object({
+        action: Type.String({
+          description: '"delete" to remove a file, or "move" to rename/move a file within workspace',
+        }),
+        path: Type.String({
+          description: "Target file path (or source path when moving)",
+        }),
+        destinationPath: Type.Optional(
+          Type.String({
+            description: "Destination file path when action is move",
+          }),
+        ),
+      }),
+      async execute(
+        _toolCallId,
+        fsParams: { action: string; path: string; destinationPath?: string },
+      ) {
+        const action = fsParams.action?.trim().toLowerCase() ?? "";
+        const cleanSrc = typeof fsParams.path === "string" ? fsParams.path.trim().replace(/^@/, "") : "";
+        if (!cleanSrc) {
+          throw new Error("`path` 不能为空。");
+        }
+        const srcAbs = path.resolve(cwd, cleanSrc);
+        if (action === "delete") {
+          await overlay.deleteFile(srcAbs);
+          return {
+            content: [{ type: "text" as const, text: `Deleted (overlay): ${cleanSrc}` }],
+          };
+        }
+        if (action === "move") {
+          const cleanDst =
+            typeof fsParams.destinationPath === "string"
+              ? fsParams.destinationPath.trim().replace(/^@/, "")
+              : "";
+          if (!cleanDst) {
+            throw new Error("`action` 为 \"move\" 时必须提供非空的 `destinationPath`。");
+          }
+          const dstAbs = path.resolve(cwd, cleanDst);
+          await overlay.moveFile(srcAbs, dstAbs);
+          return {
+            content: [
+              { type: "text" as const, text: `Moved (overlay): ${cleanSrc} -> ${cleanDst}` },
+            ],
+          };
+        }
+        throw new Error(`不支持的 fs_ops action: "${fsParams.action}"（仅支持 "delete" 或 "move"）。`);
+      },
+    });
+  }
   if (allowedBuiltins.has("grep")) {
     const baseGrep = piSdk.createGrepToolDefinition(cwd);
     customTools.push(overlay ? wrapGrepToolForOverlay(baseGrep, cwd, overlay) : baseGrep);
@@ -581,12 +754,16 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
   });
 
   const appendPrompts: string[] = [];
-  if (promptAbs && fs.existsSync(promptAbs)) {
-    appendPrompts.push(fs.readFileSync(promptAbs, "utf8"));
+  if (promptAbs) {
+    const promptContent = readPromptFileCached(promptAbs);
+    if (promptContent !== null) {
+      appendPrompts.push(promptContent);
+    }
   }
   if (isolation === "overlay") {
     appendPrompts.push(
       "你当前运行在进程内写时复制隔离沙箱（CoW Overlay）中：请仅使用 `read`、`edit`、`write`、`grep`、`find`、`ls` 操作文件；" +
+        "如需安全删除或重命名/移动文件，请使用 `fs_ops` 工具（`action: \"delete\" | \"move\"`）；" +
         "不要调用 `p4` / `git` 变更命令，也不要在 `bash` 中运行重型全量编译，合并与版本控制检出将由父编排器统一原子完成。",
     );
   }

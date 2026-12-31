@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pruneOverlayBundles } from "./isolation/bundle-store.ts";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type PlacementMode = "split" | "tab" | "bg";
@@ -428,6 +429,7 @@ export function pruneTaskStorageDir(
     cap * 2,
     minAgeMs,
   );
+  removed += pruneOverlayBundles(path.join(taskDir, "overlays"), cap, minAgeMs);
   return removed;
 }
 

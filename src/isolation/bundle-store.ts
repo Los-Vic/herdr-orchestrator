@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { FileFormattingMeta } from "./cow-overlay.ts";
+import { type FileFormattingMeta, isInsideWorkspace, sha256Hex } from "./cow-overlay.ts";
 import type { MergedFileItem } from "./merge-engine.ts";
 
 export type BundleStatus = "pending" | "applied" | "conflict";
@@ -10,6 +10,7 @@ export interface SerializedBundleFile {
   absPath: string;
   relPath: string;
   isNewFile: boolean;
+  isDeleted?: boolean;
   baseSha256: string | null;
   mergedBase64: string;
   mergedSha256: string;
@@ -47,6 +48,22 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
   }
 }
 
+function serializeMergedFiles(
+  mergedFiles: readonly MergedFileItem[],
+): SerializedBundleFile[] {
+  return mergedFiles.map((f) => ({
+    absPath: f.absPath,
+    relPath: f.relPath,
+    isNewFile: f.isNewFile,
+    isDeleted: Boolean(f.isDeleted),
+    baseSha256: f.baseSha256,
+    mergedBase64: f.mergedBuffer.toString("base64"),
+    mergedSha256: f.mergedSha256,
+    formatting: f.formatting,
+    workers: [...f.workers],
+  }));
+}
+
 export function saveOverlayBundle(
   overlaysDir: string,
   params: {
@@ -67,16 +84,7 @@ export function saveOverlayBundle(
     status: params.status,
     createdAt: Date.now(),
     ...(params.lastError ? { lastError: params.lastError } : {}),
-    files: params.mergedFiles.map((f) => ({
-      absPath: f.absPath,
-      relPath: f.relPath,
-      isNewFile: f.isNewFile,
-      baseSha256: f.baseSha256,
-      mergedBase64: f.mergedBuffer.toString("base64"),
-      mergedSha256: f.mergedSha256,
-      formatting: f.formatting,
-      workers: [...f.workers],
-    })),
+    files: serializeMergedFiles(params.mergedFiles),
   };
 
   const filePath = path.join(overlaysDir, `${bundleId}.json`);
@@ -87,7 +95,13 @@ export function saveOverlayBundle(
 export function updateOverlayBundleStatus(
   overlaysDir: string,
   bundleId: string,
-  patch: { status: BundleStatus; appliedAt?: number; changelist?: string; lastError?: string | null },
+  patch: {
+    status: BundleStatus;
+    appliedAt?: number;
+    changelist?: string;
+    lastError?: string | null;
+    mergedFiles?: readonly MergedFileItem[];
+  },
 ): OverlayBundle | null {
   const existing = loadOverlayBundle(overlaysDir, bundleId);
   if (!existing) return null;
@@ -96,6 +110,7 @@ export function updateOverlayBundleStatus(
     status: patch.status,
     ...(patch.appliedAt !== undefined ? { appliedAt: patch.appliedAt } : {}),
     ...(patch.changelist !== undefined ? { changelist: patch.changelist } : {}),
+    ...(patch.mergedFiles !== undefined ? { files: serializeMergedFiles(patch.mergedFiles) } : {}),
   };
   if (patch.lastError === null) {
     delete updated.lastError;
@@ -105,6 +120,73 @@ export function updateOverlayBundleStatus(
   const filePath = path.join(overlaysDir, `${existing.bundleId}.json`);
   writeJsonAtomic(filePath, updated);
   return updated;
+}
+
+export function validateBundleAgainstDisk(
+  bundle: OverlayBundle,
+  targetCwd: string,
+): { ok: boolean; errorMessage?: string } {
+  if (!isInsideWorkspace(targetCwd, bundle.cwd) || !isInsideWorkspace(bundle.cwd, targetCwd)) {
+    return {
+      ok: false,
+      errorMessage: `恢复包工作区 "${bundle.cwd}" 与当前工作区 "${targetCwd}" 不匹配，已拒绝应用（可使用 --force 强制应用）。`,
+    };
+  }
+
+  for (const f of bundle.files) {
+    if (!isInsideWorkspace(targetCwd, f.absPath)) {
+      return {
+        ok: false,
+        errorMessage: `恢复包文件路径 "${f.absPath}" 超出当前工作区 "${targetCwd}"，已拦截应用。`,
+      };
+    }
+
+    let diskBuf: Buffer | null = null;
+    try {
+      diskBuf = fs.readFileSync(f.absPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return {
+          ok: false,
+          errorMessage: `读取磁盘文件 "${f.relPath}" 失败：${(err as Error).message}`,
+        };
+      }
+      diskBuf = null;
+    }
+    const diskSha = diskBuf ? sha256Hex(diskBuf) : null;
+
+    if (f.isNewFile) {
+      if (diskBuf !== null && diskSha !== f.mergedSha256) {
+        return {
+          ok: false,
+          errorMessage: `文件 "${f.relPath}" 自恢复包创建后已被外部创建且内容不同，为防覆盖已中断应用（可使用 --force 强制应用）。`,
+        };
+      }
+      continue;
+    }
+
+    if (f.isDeleted) {
+      if (diskBuf !== null && f.baseSha256 && diskSha !== f.baseSha256) {
+        return {
+          ok: false,
+          errorMessage: `待删除文件 "${f.relPath}" 自恢复包创建后已被外部修改，为防误删已中断应用（可使用 --force 强制应用）。`,
+        };
+      }
+      continue;
+    }
+
+    if (
+      diskBuf === null ||
+      (f.baseSha256 && diskSha !== f.baseSha256 && diskSha !== f.mergedSha256)
+    ) {
+      return {
+        ok: false,
+        errorMessage: `文件 "${f.relPath}" 自恢复包创建后已被外部${diskBuf === null ? "删除" : "修改"}，为防覆盖已中断应用（可使用 --force 强制应用）。`,
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 export function loadOverlayBundle(overlaysDir: string, bundleId: string): OverlayBundle | null {
@@ -121,14 +203,27 @@ export function loadOverlayBundle(overlaysDir: string, bundleId: string): Overla
   }
 }
 
-export function listOverlayBundles(overlaysDir: string): OverlayBundle[] {
+export function listOverlayBundles(
+  overlaysDir: string,
+  options?: { limit?: number; status?: BundleStatus },
+): OverlayBundle[] {
   if (!fs.existsSync(overlaysDir)) return [];
   const out: OverlayBundle[] = [];
+  const limit = options?.limit;
+  const filterStatus = options?.status;
   try {
-    for (const dirent of fs.readdirSync(overlaysDir, { withFileTypes: true })) {
-      if (!dirent.isFile() || !dirent.name.endsWith(".json")) continue;
-      const loaded = loadOverlayBundle(overlaysDir, dirent.name);
-      if (loaded) out.push(loaded);
+    const names = fs
+      .readdirSync(overlaysDir, { withFileTypes: true })
+      .filter((dirent) => dirent.isFile() && dirent.name.endsWith(".json"))
+      .map((dirent) => dirent.name)
+      .sort((a, b) => (b > a ? 1 : b < a ? -1 : 0));
+
+    for (const name of names) {
+      const loaded = loadOverlayBundle(overlaysDir, name);
+      if (!loaded) continue;
+      if (filterStatus && loaded.status !== filterStatus) continue;
+      out.push(loaded);
+      if (limit !== undefined && out.length >= limit) break;
     }
   } catch {
     return [];
@@ -137,11 +232,77 @@ export function listOverlayBundles(overlaysDir: string): OverlayBundle[] {
   return out;
 }
 
+export function pruneOverlayBundles(
+  overlaysDir: string,
+  maxKeep = 30,
+  minAgeMs = 10 * 60 * 1000,
+): number {
+  if (!fs.existsSync(overlaysDir)) return 0;
+  const now = Date.now();
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  let removed = 0;
+
+  let entries: Array<{ name: string; filePath: string; mtimeMs: number }> = [];
+  try {
+    for (const dirent of fs.readdirSync(overlaysDir, { withFileTypes: true })) {
+      if (!dirent.isFile() || !dirent.name.endsWith(".json")) continue;
+      const filePath = path.join(overlaysDir, dirent.name);
+      try {
+        const st = fs.statSync(filePath);
+        entries.push({ name: dirent.name, filePath, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore racing deletions
+      }
+    }
+  } catch {
+    return 0;
+  }
+
+  entries.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return b.name > a.name ? 1 : b.name < a.name ? -1 : 0;
+  });
+
+  let appliedCount = 0;
+  let unresolvedCount = 0;
+
+  for (const item of entries) {
+    const loaded = loadOverlayBundle(overlaysDir, item.name);
+    if (!loaded) continue;
+    const ageMs = now - item.mtimeMs;
+
+    if (loaded.status === "applied") {
+      appliedCount++;
+      if (appliedCount > maxKeep && ageMs > minAgeMs) {
+        try {
+          fs.rmSync(item.filePath, { force: true });
+          removed++;
+        } catch {
+          // Ignore delete errors
+        }
+      }
+    } else {
+      unresolvedCount++;
+      if (unresolvedCount > maxKeep * 3 && ageMs > sevenDaysMs) {
+        try {
+          fs.rmSync(item.filePath, { force: true });
+          removed++;
+        } catch {
+          // Ignore delete errors
+        }
+      }
+    }
+  }
+
+  return removed;
+}
+
 export function hydrateBundleFiles(bundle: OverlayBundle): MergedFileItem[] {
   return bundle.files.map((f) => ({
     absPath: f.absPath,
     relPath: f.relPath,
     isNewFile: f.isNewFile,
+    isDeleted: Boolean(f.isDeleted),
     baseBuffer: null,
     baseSha256: f.baseSha256,
     mergedBuffer: Buffer.from(f.mergedBase64, "base64"),

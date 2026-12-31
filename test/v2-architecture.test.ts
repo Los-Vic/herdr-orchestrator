@@ -118,7 +118,11 @@ if (typeof module.registerHooks === "function") {
   });
 }
 
-const { evaluateWorkerShellCommand, registerOrchestratorGuards } = await import("../src/guards.ts");
+const {
+  evaluateWorkerShellCommand,
+  matchesOrchestratorIntent,
+  registerOrchestratorGuards,
+} = await import("../src/guards.ts");
 const { CowOverlay, isInsideWorkspace } = await import("../src/isolation/cow-overlay.ts");
 const { executeV2Dispatch } = await import("../src/scheduler/v2-dispatcher.ts");
 const { mergeThreeWayText, mergeWorkerOverlays } = await import("../src/isolation/merge-engine.ts");
@@ -1956,6 +1960,129 @@ describe("ReDoS guard performance and roleSpec.verify smart routing regressions"
       allowGitCommit: false,
     });
     assert.equal(blockedSed?.block, true);
+
+    const longPwshCmd = `pwsh ${Array.from({ length: 80 }, (_, i) => `-opt${i}`).join(" ")} -NoMatch`;
+    const t2 = performance.now();
+    const pwshRes = evaluateWorkerShellCommand(longPwshCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const pwshElapsed = performance.now() - t2;
+    assert.equal(pwshRes, undefined);
+    assert.ok(
+      pwshElapsed < 20,
+      `expected long pwsh command check < 20ms, got ${pwshElapsed.toFixed(2)}ms`,
+    );
+
+    const longBashCmd = `bash ${Array.from({ length: 80 }, (_, i) => `-${String.fromCharCode(97 + (i % 26))}`).join(" ")} -NoMatch`;
+    const t3 = performance.now();
+    const bashRes = evaluateWorkerShellCommand(longBashCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const bashElapsed = performance.now() - t3;
+    assert.equal(bashRes, undefined);
+    assert.ok(
+      bashElapsed < 20,
+      `expected long bash command check < 20ms, got ${bashElapsed.toFixed(2)}ms`,
+    );
+
+    const blockedPwsh = evaluateWorkerShellCommand(
+      'pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Remove-Item a.ts"',
+      {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+        allowGitCommit: false,
+      },
+    );
+    assert.equal(blockedPwsh?.block, true);
+
+    const blockedPwshWithDigitsAndPaths = evaluateWorkerShellCommand(
+      'pwsh -WindowStyle 0 -WorkingDirectory /tmp -Version 7.4 -ConfigurationName ./cfg -Command "Remove-Item a.ts"',
+      {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+        allowGitCommit: false,
+      },
+    );
+    assert.equal(blockedPwshWithDigitsAndPaths?.block, true);
+
+    const longEnvCmd = `${"env a=a=a ".repeat(40)}nope`;
+    const t4 = performance.now();
+    const envRes = evaluateWorkerShellCommand(longEnvCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const envElapsed = performance.now() - t4;
+    assert.equal(envRes, undefined);
+    assert.ok(envElapsed < 20, `expected long env command check < 20ms, got ${envElapsed.toFixed(2)}ms`);
+
+    const longP4Cmd = `p4 ${"-s ".repeat(60)}info`;
+    const t5 = performance.now();
+    const p4Res = evaluateWorkerShellCommand(longP4Cmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const p4Elapsed = performance.now() - t5;
+    assert.equal(p4Res, undefined);
+    assert.ok(p4Elapsed < 20, `expected long p4 command check < 20ms, got ${p4Elapsed.toFixed(2)}ms`);
+
+    const longNewlineCmd = `${"\n".repeat(20000)}nope`;
+    const t6 = performance.now();
+    const nlRes = evaluateWorkerShellCommand(longNewlineCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const nlElapsed = performance.now() - t6;
+    assert.equal(nlRes, undefined);
+    assert.ok(nlElapsed < 20, `expected long newline command check < 20ms, got ${nlElapsed.toFixed(2)}ms`);
+
+    const t7 = performance.now();
+    const intentARes = matchesOrchestratorIntent(`${"a".repeat(20000)} `, ["dispatch"]);
+    const intentAElapsed = performance.now() - t7;
+    assert.equal(intentARes, null);
+    assert.ok(
+      intentAElapsed < 20,
+      `expected long 'a' intent check < 20ms, got ${intentAElapsed.toFixed(2)}ms`,
+    );
+
+    const t8 = performance.now();
+    const intentSlashRes = matchesOrchestratorIntent(`${"/".repeat(20000)} `, ["dispatch"]);
+    const intentSlashElapsed = performance.now() - t8;
+    assert.equal(intentSlashRes, null);
+    assert.ok(
+      intentSlashElapsed < 20,
+      `expected long '/' intent check < 20ms, got ${intentSlashElapsed.toFixed(2)}ms`,
+    );
+
+    const t9 = performance.now();
+    const intentPunctRes = matchesOrchestratorIntent(`${")".repeat(20000)}a.ts`, ["dispatch"]);
+    const intentPunctElapsed = performance.now() - t9;
+    assert.equal(intentPunctRes, null);
+    assert.ok(
+      intentPunctElapsed < 20,
+      `expected long ')' filename intent check < 20ms, got ${intentPunctElapsed.toFixed(2)}ms`,
+    );
+
+    assert.equal(
+      matchesOrchestratorIntent("check (src/scheduler/v2-dispatcher.ts) and (config.ts), please", [
+        "v2-dispatcher",
+        "config",
+      ]),
+      null,
+    );
   });
 
   it("auto-routes roleSpec.verify on wait:true to inproc, keeps wait:false on PTY, and ignores bare {{foo}}", async () => {
@@ -2090,5 +2217,487 @@ describe("ReDoS guard performance and roleSpec.verify smart routing regressions"
       if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
       else process.env.HC_TERMINAL_ID = prevHc;
     }
+  });
+});
+
+describe("CowOverlay delete/move tombstones, merge modify_delete, and P4 delete", () => {
+  it("supports deleteFile, moveFile, ls tombstones, modify_delete conflict, extractConflictExcerpt, and P4 delete", async () => {
+    const { extractConflictExcerpt } = await import("../src/isolation/merge-engine.ts");
+    const cwd = makeTempDir("herdr-tombstone-");
+    const oldFile = path.join(cwd, "src", "old.ts");
+    const moveSrc = path.join(cwd, "src", "move-src.ts");
+    const moveDst = path.join(cwd, "src", "new-mod", "move-dst.ts");
+    const conflictFile = path.join(cwd, "src", "conflict.ts");
+
+    fs.mkdirSync(path.dirname(oldFile), { recursive: true });
+    fs.writeFileSync(oldFile, "export const oldVal = 1;\n", "utf8");
+    fs.writeFileSync(moveSrc, "export const moved = true;\n", "utf8");
+    fs.writeFileSync(conflictFile, "export const c = 1;\n", "utf8");
+
+    const ov1 = new CowOverlay("w-del-move", cwd);
+    await ov1.deleteFile(oldFile);
+    await ov1.moveFile(moveSrc, moveDst);
+
+    assert.equal(ov1.hasDeletedFile(oldFile), true);
+    assert.equal(ov1.hasFile(oldFile), false);
+    assert.equal(ov1.hasDeletedFile(moveSrc), true);
+    assert.equal(ov1.hasFile(moveDst), true);
+    assert.equal(ov1.hasVirtualDir(path.dirname(moveDst)), true);
+    assert.equal(fs.existsSync(oldFile), true, "disk file must remain untouched until commit");
+    assert.equal(fs.existsSync(moveSrc), true, "disk source must remain untouched until commit");
+
+    await assert.rejects(
+      () => ov1.readFile(oldFile),
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+    const ops = ov1.createToolOperations();
+    const srcEntries = await ops.ls.readdir(path.join(cwd, "src"));
+    assert.ok(!srcEntries.includes("old.ts"));
+    assert.ok(!srcEntries.includes("move-src.ts"));
+    assert.ok(srcEntries.includes("new-mod"));
+    assert.equal(await ops.ls.exists(oldFile), false);
+
+    // Single-writer merge produces isDeleted: true and isNewFile: true items
+    const mergedOk = await mergeWorkerOverlays([ov1]);
+    assert.equal(mergedOk.ok, true);
+    const delItem = mergedOk.mergedFiles.find((f) => f.relPath === "src/old.ts");
+    const moveSrcItem = mergedOk.mergedFiles.find((f) => f.relPath === "src/move-src.ts");
+    const moveDstItem = mergedOk.mergedFiles.find((f) => f.relPath === "src/new-mod/move-dst.ts");
+    assert.equal(delItem?.isDeleted, true);
+    assert.equal(moveSrcItem?.isDeleted, true);
+    assert.equal(moveDstItem?.isNewFile, true);
+
+    // Concurrent delete vs modify triggers modify_delete conflict
+    const ovDel = new CowOverlay("w-del", cwd);
+    const ovMod = new CowOverlay("w-mod", cwd);
+    await ovDel.deleteFile(conflictFile);
+    await ovMod.writeFile(conflictFile, "export const c = 2;\n");
+
+    const mergedConflict = await mergeWorkerOverlays([ovDel, ovMod]);
+    assert.equal(mergedConflict.ok, false);
+    assert.equal(mergedConflict.conflicts.length, 1);
+    assert.equal(mergedConflict.conflicts[0].kind, "modify_delete");
+
+    // extractConflictExcerpt compresses oversized conflict preview around markers
+    const filler = Array.from({ length: 120 }, (_, i) => `const line${i} = ${i};`).join("\n");
+    const bigConflict = `${filler}\n<<<<<<< ours\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> theirs\n${filler}`;
+    const excerpt = extractConflictExcerpt(bigConflict, 3, 1200);
+    assert.ok(excerpt.includes("<<<<<<< ours"));
+    assert.ok(excerpt.includes(">>>>>>> theirs"));
+    assert.ok(excerpt.length < bigConflict.length);
+
+    // commitMergedFilesToPerforce issues p4 delete for tracked deleted file and removes it locally
+    const p4Calls: string[] = [];
+    const trackedDelItem = mergedOk.mergedFiles.filter((f) => f.relPath === "src/old.ts");
+    const p4Res = await commitMergedFilesToPerforce(
+      async (cmd, args) => {
+        p4Calls.push(`${cmd} ${args.join(" ")}`);
+        if (args.includes("fstat")) {
+          return {
+            code: 0,
+            stdout: `... depotFile //depot/src/old.ts\n... clientFile ${oldFile}\n... haveRev 3\n`,
+            stderr: "",
+          };
+        }
+        if (args.includes("change") && args.includes("-o")) {
+          return {
+            code: 0,
+            stdout: "Change: new\nDescription:\n\t<enter description here>\n",
+            stderr: "",
+          };
+        }
+        if (args.includes("change") && args.includes("-i")) {
+          return { code: 0, stdout: "Change 101 created.\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      trackedDelItem,
+      { cwd, title: "delete old", changelist: "new" },
+    );
+    assert.equal(p4Res.ok, true);
+    assert.ok(p4Calls.some((c) => c.includes(" delete ")));
+    assert.ok(p4Res.deletedFiles?.includes("src/old.ts"));
+    assert.equal(fs.existsSync(oldFile), false);
+  });
+});
+
+describe("Junction/symlink workspace & canonicalizeWorkspaceTarget casing", () => {
+  it("recognizes real workspace file under symlink/junction workspace and preserves disk casing", async () => {
+    const { canonicalizeWorkspaceTarget } = await import("../src/isolation/cow-overlay.ts");
+    const realWs = makeTempDir("herdr-real-ws-");
+    const linkParent = makeTempDir("herdr-link-parent-");
+    const realFile = path.join(realWs, "src", "RealCase.ts");
+    fs.mkdirSync(path.dirname(realFile), { recursive: true });
+    fs.writeFileSync(realFile, "export {};\n", "utf8");
+
+    if (process.platform === "win32") {
+      const lowerQuery = path.join(realWs, "src", "realcase.ts");
+      const canonical = canonicalizeWorkspaceTarget(realWs, lowerQuery);
+      assert.equal(path.basename(canonical.absPath), "RealCase.ts");
+    }
+
+    const linkWs = path.join(linkParent, "ws-link");
+    let created = false;
+    try {
+      fs.symlinkSync(realWs, linkWs, process.platform === "win32" ? "junction" : "dir");
+      created = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EACCES") throw err;
+    }
+
+    if (created) {
+      assert.equal(isInsideWorkspace(linkWs, realFile), true);
+    }
+  });
+});
+
+describe("Hybrid routing safety, Perforce auto-routing, and non-overlay verify", () => {
+  it("rejects runtime:pty mixed with v2-only features and auto-routes P4 workspace to inproc", async () => {
+    const { hasPerforceWorkspaceHint } = await import("../src/vcs/detector.ts");
+    const cwd = makeTempDir("herdr-p4-route-");
+    const agentDir = makeTempDir("herdr-p4-route-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "term-parent-p4";
+
+    fs.writeFileSync(path.join(cwd, ".p4config"), "P4CLIENT=mock-ws\n", "utf8");
+    assert.equal(hasPerforceWorkspaceHint(cwd), true);
+
+    let inprocCalls = 0;
+    let dispatchTool: any;
+    const fakePi = {
+      on: () => {},
+      registerTool: (t: any) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      registerCommand: () => {},
+      registerFlag: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async () => ({ code: 1, stdout: "", stderr: "PTY_SENTINEL" }),
+    };
+
+    herdrOrchestrator(fakePi as never, {
+      inprocSessionFactory: async () => {
+        inprocCalls++;
+        return {
+          runTurn: async () => ({
+            report: "ok",
+            reportStatus: "done" as const,
+            deliveredVia: "herdr_report" as const,
+            turns: 1,
+          }),
+          dispose: () => {},
+        };
+      },
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: false,
+      model: { provider: "mock", id: "m-fast" },
+      ui: { setStatus: () => {}, notify: () => {} },
+    };
+
+    try {
+      // runtime: "pty" mixed with verify / dependsOn / isolation: "overlay" / changelist must throw
+      for (const badParams of [
+        { role: "implementer", task: "x", runtime: "pty", verify: ["echo ok"] },
+        { role: "implementer", task: "x", runtime: "pty", tasks: [{ id: "a", role: "scout", task: "1" }, { id: "b", role: "scout", task: "2", dependsOn: ["a"] }] },
+        { role: "implementer", task: "x", runtime: "pty", isolation: "overlay" },
+        { role: "implementer", task: "x", runtime: "pty", changelist: "new" },
+      ]) {
+        await assert.rejects(() =>
+          dispatchTool.execute("bad-mix", badParams, undefined, undefined, ctx),
+        );
+      }
+
+      // Single implementer with wait:true inside .p4config workspace auto-routes to inproc
+      const res = await dispatchTool.execute(
+        "p4-auto",
+        { role: "implementer", task: "edit file", wait: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(res.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+
+  it("executes node.verify for isolation:none writable node in post-DAG phase", async () => {
+    const cwd = makeTempDir("herdr-none-verify-");
+    let verifyRan = false;
+    const { loadHarnessConfig } = await import("../src/config.ts");
+    const config = loadHarnessConfig(cwd);
+
+    const res = await executeV2Dispatch({
+      pi: {
+        exec: async () => ({ code: 0, stdout: "ok", stderr: "" }),
+      } as never,
+      ctx: {
+        cwd,
+        hasUI: false,
+        model: { provider: "mock", id: "m-fast" },
+        ui: { setStatus: () => {}, notify: () => {} },
+      } as never,
+      config,
+      isSingleMode: true,
+      waitTimeoutSec: 30,
+      nodes: [
+        {
+          id: "w-none",
+          role: "implementer",
+          task: "direct edit",
+          isolation: "none",
+          verify: ["echo verify-none-marker"],
+        },
+      ],
+      verifyShellExec: async (cmd: string) => {
+        if (cmd.includes("verify-none-marker")) verifyRan = true;
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+      inprocSessionFactory: async () => ({
+        runTurn: async () => ({
+          report: "done",
+          reportStatus: "done" as const,
+          deliveredVia: "herdr_report" as const,
+          turns: 1,
+        }),
+        dispose: () => {},
+      }),
+    });
+
+    assert.equal(res.details.status, "completed");
+    assert.equal(verifyRan, true);
+  });
+});
+
+describe("DAG scheduler eliminates false stall with mixed overlay + non-overlay writers", () => {
+  it("runs D(non-overlay writer) and C(overlay dependsOn D) before slow S(scout) finishes", async () => {
+    const t0 = performance.now();
+    const doneAt = new Map<string, number>();
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    const nodes = normalizeAndValidateDag([
+      { id: "A", role: "implementer", task: "a", writable: true, usesOverlay: true, meta: {} },
+      { id: "S", role: "scout", task: "s", writable: false, usesOverlay: false, meta: {} },
+      { id: "D", role: "implementer", task: "d", writable: true, usesOverlay: false, meta: {} },
+      { id: "C", role: "implementer", task: "c", writable: true, usesOverlay: true, dependsOn: ["D"], meta: {} },
+    ]);
+
+    const res = await executeDag({
+      nodes,
+      maxConcurrency: 4,
+      executeNode: async (node) => {
+        if (node.id === "S") await sleep(250);
+        else await sleep(15);
+        doneAt.set(node.id, performance.now() - t0);
+        return { status: "completed" as const, report: node.id, result: {} };
+      },
+      flushOverlayWave: async () => ({ ok: true }),
+    });
+
+    assert.equal(res.status, "completed");
+    assert.ok(doneAt.get("D")! < doneAt.get("S")!, `expected D before S: D=${doneAt.get("D")} S=${doneAt.get("S")}`);
+    assert.ok(doneAt.get("C")! < doneAt.get("S")!, `expected C before S: C=${doneAt.get("C")} S=${doneAt.get("S")}`);
+    assert.ok(doneAt.get("C")! < 200, `expected C to finish well before S, got ${doneAt.get("C")?.toFixed(1)}ms`);
+
+    const syncThrowNodes = normalizeAndValidateDag([
+      { id: "X", role: "implementer", task: "x", writable: true, usesOverlay: false, meta: {} },
+    ]);
+    const syncThrowRes = await executeDag({
+      nodes: syncThrowNodes,
+      maxConcurrency: 2,
+      executeNode: () => {
+        throw new Error("sync boom");
+      },
+    });
+    assert.equal(syncThrowRes.status, "failed");
+  });
+});
+
+describe("Bundle update, drift guard with --force, and pruneTaskStorageDir", () => {
+  it("updates bundle files, rejects drifted apply without force, allows --force, and prunes only old applied bundles", async () => {
+    const {
+      hydrateBundleFiles,
+      listOverlayBundles,
+      saveOverlayBundle,
+      updateOverlayBundleStatus,
+    } = await import("../src/isolation/bundle-store.ts");
+    const { applySavedOverlayBundle } = await import("../src/scheduler/v2-dispatcher.ts");
+    const { getTaskStorageDir, loadHarnessConfig, pruneTaskStorageDir } = await import("../src/config.ts");
+
+    const cwd = makeTempDir("herdr-bundle-drift-");
+    const config = loadHarnessConfig(cwd);
+    const taskDir = getTaskStorageDir(cwd, config);
+    const overlaysDir = path.join(taskDir, "overlays");
+    const targetFile = path.join(cwd, "src", "app.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    const baseBuf = Buffer.from("export const v = 1;\n", "utf8");
+    fs.writeFileSync(targetFile, baseBuf);
+
+    const ov = new CowOverlay("w-b1", cwd);
+    await ov.writeFile(targetFile, "export const v = 2;\n");
+    const merged1 = (await mergeWorkerOverlays([ov])).mergedFiles;
+
+    const saved = saveOverlayBundle(overlaysDir, {
+      cwd,
+      title: "initial",
+      status: "pending",
+      mergedFiles: merged1,
+    });
+
+    // Update bundle files (simulating auto-repair)
+    const ov2 = new CowOverlay("w-b2", cwd);
+    await ov2.writeFile(targetFile, "export const v = 3;\n");
+    const merged2 = (await mergeWorkerOverlays([ov2])).mergedFiles;
+    const updated = updateOverlayBundleStatus(overlaysDir, saved.bundleId, {
+      status: "pending",
+      mergedFiles: merged2,
+    });
+    assert.ok(updated);
+    assert.equal(hydrateBundleFiles(updated!)[0].mergedBuffer.toString("utf8"), "export const v = 3;\n");
+
+    // External drift on disk -> apply without force fails
+    fs.writeFileSync(targetFile, "export const v = 999;\n", "utf8");
+    const fakePi = { exec: async () => ({ code: 0, stdout: "", stderr: "" }) } as never;
+    const drifted = await applySavedOverlayBundle({
+      pi: fakePi,
+      cwd,
+      config,
+      bundleId: saved.bundleId,
+      force: false,
+      vcsExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    assert.equal(drifted.ok, false);
+
+    // Apply with force: true succeeds and writes repaired content
+    const forced = await applySavedOverlayBundle({
+      pi: fakePi,
+      cwd,
+      config,
+      bundleId: saved.bundleId,
+      force: true,
+      vcsExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    assert.equal(forced.ok, true);
+    assert.equal(fs.readFileSync(targetFile, "utf8"), "export const v = 3;\n");
+
+    // Prune applied bundles > maxKeep while preserving pending bundle
+    const pendingBundle = saveOverlayBundle(overlaysDir, {
+      cwd,
+      title: "keep-pending",
+      status: "pending",
+      mergedFiles: merged1,
+    });
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    for (let i = 0; i < 35; i++) {
+      const b = saveOverlayBundle(overlaysDir, {
+        cwd,
+        title: `applied-${i}`,
+        status: "applied",
+        mergedFiles: merged1,
+      });
+      const fp = path.join(overlaysDir, `${b.bundleId}.json`);
+      fs.utimesSync(fp, oldTime, oldTime);
+    }
+    fs.utimesSync(path.join(overlaysDir, `${pendingBundle.bundleId}.json`), oldTime, oldTime);
+
+    const removed = pruneTaskStorageDir(taskDir, 30, 10 * 60 * 1000);
+    assert.ok(removed >= 5);
+    const remainingPending = listOverlayBundles(overlaysDir, { status: "pending" });
+    assert.ok(remainingPending.some((b) => b.bundleId === pendingBundle.bundleId));
+  });
+});
+
+describe("Overlay find/grep tool wrappers", () => {
+  it("supports virtual directories created in overlay and deduplicates/filters grep results", async () => {
+    const { wrapFindToolForOverlay, wrapGrepToolForOverlay } = await import(
+      "../src/runtime/inproc-runner.ts"
+    );
+
+    const cwd = makeTempDir("herdr-overlay-tools-");
+    const srcDir = path.join(cwd, "src");
+    fs.mkdirSync(srcDir, { recursive: true });
+    const fileA = path.join(srcDir, "a.ts");
+    const fileDel = path.join(srcDir, "del.ts");
+    fs.writeFileSync(fileA, "export const val = 'old_code';\n", "utf8");
+    fs.writeFileSync(fileDel, "export const gone = 'old_code';\n", "utf8");
+
+    const ov = new CowOverlay("w-tools", cwd);
+    const virtualDir = path.join(srcDir, "new-mod");
+    const virtualFile = path.join(virtualDir, "index.ts");
+    await ov.writeFile(virtualFile, "export const created = 'needle_hit';\n");
+    await ov.writeFile(fileA, "export const val = 'new_code needle_hit';\n");
+    await ov.deleteFile(fileDel);
+
+    const baseFind = {
+      name: "find",
+      label: "find",
+      description: "find",
+      parameters: {},
+      execute: async (_id: string, params: { path?: string }) => {
+        if (params.path === "src/new-mod") {
+          throw new Error(`Path not found: ${virtualDir}`);
+        }
+        return {
+          content: [{ type: "text" as const, text: "a.ts\ndel.ts" }],
+        };
+      },
+    } as never;
+
+    const baseGrep = {
+      name: "grep",
+      label: "grep",
+      description: "grep",
+      parameters: {},
+      execute: async (_id: string, params: { path?: string }) => {
+        if (params.path === "src/new-mod") {
+          throw new Error(`Path not found: ${virtualDir}`);
+        }
+        if (params.path === "src/a.ts") {
+          return {
+            content: [{ type: "text" as const, text: "a.ts:1: export const val = 'old_code';" }],
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "a.ts:1: export const val = 'old_code';\ndel.ts:1: export const gone = 'old_code';",
+            },
+          ],
+        };
+      },
+    } as never;
+
+    const wrappedFind = wrapFindToolForOverlay(baseFind, cwd, ov);
+    const wrappedGrep = wrapGrepToolForOverlay(baseGrep, cwd, ov);
+
+    const findVirtual = await wrappedFind.execute("c1", { path: "src/new-mod", pattern: "*.ts" }, undefined, undefined, {} as never);
+    assert.equal(findVirtual.content[0].type, "text");
+    assert.equal((findVirtual.content[0] as { text: string }).text, "index.ts");
+
+    const grepVirtual = await wrappedGrep.execute("c2", { path: "src/new-mod", pattern: "needle_hit" }, undefined, undefined, {} as never);
+    assert.equal((grepVirtual.content[0] as { text: string }).text, "index.ts:1: export const created = 'needle_hit';");
+
+    const grepSubdir = await wrappedGrep.execute("c3", { path: "src", pattern: "needle_hit" }, undefined, undefined, {} as never);
+    const subLines = (grepSubdir.content[0] as { text: string }).text.split("\n");
+    assert.ok(subLines.includes("new-mod/index.ts:1: export const created = 'needle_hit';"));
+    assert.ok(subLines.includes("a.ts:1: export const val = 'new_code needle_hit';"));
+    assert.ok(!subLines.some((l) => l.includes("old_code")), `unexpected stale line: ${subLines.join("\n")}`);
+    assert.ok(!subLines.some((l) => l.includes("del.ts")), `unexpected deleted line: ${subLines.join("\n")}`);
+    assert.equal(new Set(subLines).size, subLines.length, "grep results should not contain duplicates");
+
+    const grepSingleFile = await wrappedGrep.execute("c4", { path: "src/a.ts", pattern: "needle_hit" }, undefined, undefined, {} as never);
+    const singleLines = (grepSingleFile.content[0] as { text: string }).text.split("\n");
+    assert.deepEqual(singleLines, ["a.ts:1: export const val = 'new_code needle_hit';"]);
   });
 });

@@ -17,9 +17,9 @@ import {
 } from "./herdr-cli.ts";
 
 const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
-const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n]|\$\(|\`)\s*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
+const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n({]|\$\(|\`)[ \t\r]*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
 const GIT_GLOBAL_OPTS = String.raw`(?:-[cC]\s+\S+\s+|--(?:no-pager|git-dir=\S+|work-tree=\S+)\s+)*`;
-const P4_GLOBAL_OPTS = String.raw`(?:-(?:[cCdHpPsuvx]\s+\S+|G|s|q|z\s*\S+|--field\s+\S+)\s+)*`;
+const P4_GLOBAL_OPTS = String.raw`(?:-(?:[cCdHpPuvx]\s+\S+|G|s|q|z\s*\S+|--field\s+\S+)\s+)*`;
 
 const GIT_MUTATION_RE = new RegExp(
   `${CMD_START}git(?:\\.exe)?\\s+${GIT_GLOBAL_OPTS}(?:commit|push|merge|rebase|reset|cherry-pick|revert|tag|checkout|restore|clean|stash|apply|am)\\b`,
@@ -67,7 +67,62 @@ export interface OrchestratorDelegationState {
 
 export interface OrchestratorGuardOptions {
   hasMaybeActiveChildren?: () => boolean;
+  hasActiveInprocWriter?: () => boolean;
   getDelegationState?: () => OrchestratorDelegationState | null;
+}
+
+const NESTED_POSIX_SHELL_RE =
+  /(?:^|[;&|\n({`]|&&|\|\|)[ \t\r]*(?:env\s+[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sh|bash|zsh|dash|ksh)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(['"])([\s\S]*?)\1/gi;
+const NESTED_PWSH_SHELL_RE =
+  /(?:^|[;&|\n({`]|&&|\|\|)[ \t\r]*(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+(?:\s+[^\s'";&|\n-][^\s'";&|\n]*)?\s+)*-(?:Command|c)\s+(['"])([\s\S]*?)\1/gi;
+const NESTED_CMD_SHELL_RE =
+  /(?:^|[;&|\n({`]|&&|\|\|)[ \t\r]*cmd(?:\.exe)?\s+(?:\/[a-zA-Z]\s+)*\/[cCkK]\s+(?:"([^"]*)"|'([^']*)'|([^\r\n;&|]+))/gi;
+
+/**
+ * Extract inline scripts passed to nested shells (sh/bash/zsh/dash/ksh -c,
+ * pwsh/powershell -Command/-c, cmd /c|/k) before quote stripping, up to 2 levels deep.
+ */
+export function extractNestedShellPayloads(rawCommand: string, maxDepth = 2): string[] {
+  if (!rawCommand || maxDepth <= 0) return [];
+  const results: string[] = [];
+
+  const scan = (input: string, depth: number): void => {
+    if (depth >= maxDepth || !input) return;
+    const found: string[] = [];
+
+    for (const re of [NESTED_POSIX_SHELL_RE, NESTED_PWSH_SHELL_RE, NESTED_CMD_SHELL_RE]) {
+      re.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(input)) !== null) {
+        const rawPayload =
+          re === NESTED_CMD_SHELL_RE ? (match[1] ?? match[2] ?? match[3] ?? "") : (match[2] ?? "");
+        const unescaped = rawPayload.replace(/\\"/g, '"').trim();
+        if (unescaped) {
+          found.push(unescaped);
+          results.push(unescaped);
+        }
+        if (match[0].length === 0) {
+          re.lastIndex++;
+        }
+      }
+    }
+
+    if (depth + 1 < maxDepth) {
+      for (const payload of found) {
+        scan(payload, depth + 1);
+      }
+    }
+  };
+
+  scan(rawCommand, 0);
+  return results;
+}
+
+function collectScannedShellCommands(rawCommand: string): string[] {
+  const outer = stripShellDataPayloads(rawCommand);
+  const nested = extractNestedShellPayloads(rawCommand);
+  if (nested.length === 0) return [outer];
+  return [outer, ...nested.map((s) => stripShellDataPayloads(s))];
 }
 
 const HEREDOC_OP_RE = /^<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\([^\s;&|<>()'"]+)|([^\s;&|<>()'"]+))/;
@@ -348,16 +403,87 @@ function isPathAllowedByPatterns(
   return false;
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const FILENAME_TOKEN_RE = /^[\w-]+\.[A-Za-z0-9]{1,8}$/;
+const TOKEN_TRIM_PUNCT = new Set(
+  "\"'([{<>}])（）【】《》「」『』，。！？；：、,.!?;:",
+);
+
+function sanitizePromptForIntent(prompt: string): string {
+  const withoutCode = prompt
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]*`/g, " ");
+  return withoutCode.replace(/\S+/g, (token) => {
+    if (token.includes("/") || token.includes("\\")) {
+      return " ";
+    }
+    if (!token.includes(".")) {
+      return token;
+    }
+    let start = 0;
+    let end = token.length;
+    while (start < end && TOKEN_TRIM_PUNCT.has(token[start]!)) {
+      start += 1;
+    }
+    while (end > start && TOKEN_TRIM_PUNCT.has(token[end - 1]!)) {
+      end -= 1;
+    }
+    if (start >= end) {
+      return token;
+    }
+    const stripped = token.slice(start, end);
+    if (FILENAME_TOKEN_RE.test(stripped)) {
+      return " ";
+    }
+    return token;
+  });
+}
+
 export function matchesOrchestratorIntent(
   prompt: string,
   keywords: readonly string[],
 ): string | null {
   if (!prompt || !Array.isArray(keywords) || keywords.length === 0) return null;
-  const promptLower = prompt.toLowerCase();
+  const cleaned = sanitizePromptForIntent(prompt);
+  if (!cleaned.trim()) return null;
+
   for (const raw of keywords) {
     const keyword = raw.trim();
     if (!keyword) continue;
-    if (promptLower.includes(keyword.toLowerCase())) {
+    const escaped = escapeRegExp(keyword);
+
+    if (/^[a-z0-9_-]+$/i.test(keyword)) {
+      let working = cleaned;
+      const enNegRe = new RegExp(
+        `(?:\\b(?:don't|do\\s+not|never|no|without|avoid|not)\\s+(?:to\\s+)?)${escaped}\\b`,
+        "gi",
+      );
+      working = working.replace(enNegRe, " ");
+      if (keyword.toLowerCase() === "delegate") {
+        working = working
+          .replace(
+            /\b(?:public|private|protected|internal|static|multicast|dynamic|event|void|readonly|override|virtual|async)\s+delegate\b/gi,
+            " ",
+          )
+          .replace(/\bdelegate\s*\(/gi, " ");
+      }
+      const wordRe = new RegExp(`\\b${escaped}\\b`, "i");
+      if (wordRe.test(working)) {
+        return keyword;
+      }
+      continue;
+    }
+
+    const zhNegRe = new RegExp(
+      `(?:不要|不用|无需|毋须|别|勿|禁止|切勿|不|没必要)(?:再|去|用|走|使用|进行|做|把)?[^，。！？；,\\n]{0,4}?${escaped}`,
+      "gi",
+    );
+    const working = cleaned.replace(zhNegRe, " ");
+    const keywordRe = new RegExp(escaped, "i");
+    if (keywordRe.test(working)) {
       return keyword;
     }
   }
@@ -549,11 +675,14 @@ export function evaluateParentDelegationGuard(
         : undefined;
     if (typeof rawCmd !== "string" || !rawCmd) return undefined;
 
-    const scannedCmd = stripShellDataPayloads(rawCmd);
+    const scannedCommands = collectScannedShellCommands(rawCmd);
     if (
-      HC_FILE_MUTATION_RE.test(scannedCmd) ||
-      COW_SHELL_TOOL_WRITE_RE.test(scannedCmd) ||
-      COW_SHELL_REDIRECT_RE.test(scannedCmd)
+      scannedCommands.some(
+        (cmd) =>
+          HC_FILE_MUTATION_RE.test(cmd) ||
+          COW_SHELL_TOOL_WRITE_RE.test(cmd) ||
+          COW_SHELL_REDIRECT_RE.test(cmd),
+      )
     ) {
       return {
         block: true,
@@ -633,20 +762,31 @@ export function evaluateWorkerShellCommand(
   rawCommand: string,
   ctx: WorkerShellGuardContext,
 ): { block: true; reason: string } | undefined {
-  const scannedCmd = stripShellDataPayloads(rawCommand);
+  const scannedCommands = collectScannedShellCommands(rawCommand);
 
-  if (!ctx.writable && HC_FILE_MUTATION_RE.test(scannedCmd)) {
+  if (
+    !ctx.writable &&
+    scannedCommands.some(
+      (cmd) =>
+        HC_FILE_MUTATION_RE.test(cmd) ||
+        COW_SHELL_TOOL_WRITE_RE.test(cmd) ||
+        COW_SHELL_REDIRECT_RE.test(cmd),
+    )
+  ) {
     return {
       block: true,
-      reason: `当前会话角色 "${ctx.roleId}" 为只读权限（writable: false），禁止通过 \`hc file write/edit\` 修改文件。`,
+      reason: `当前会话角色 "${ctx.roleId}" 为只读权限（writable: false），禁止通过 Shell 重定向或文件变更命令修改工作区。`,
     };
   }
 
   if (ctx.isolation === "overlay") {
     if (
-      HC_FILE_MUTATION_RE.test(scannedCmd) ||
-      COW_SHELL_TOOL_WRITE_RE.test(scannedCmd) ||
-      COW_SHELL_REDIRECT_RE.test(scannedCmd)
+      scannedCommands.some(
+        (cmd) =>
+          HC_FILE_MUTATION_RE.test(cmd) ||
+          COW_SHELL_TOOL_WRITE_RE.test(cmd) ||
+          COW_SHELL_REDIRECT_RE.test(cmd),
+      )
     ) {
       return {
         block: true,
@@ -658,13 +798,13 @@ export function evaluateWorkerShellCommand(
   }
 
   if (!ctx.allowGitCommit) {
-    if (GIT_MUTATION_RE.test(scannedCmd)) {
+    if (scannedCommands.some((cmd) => GIT_MUTATION_RE.test(cmd))) {
       return {
         block: true,
         reason: `子角色会话 "${ctx.roleId}" 禁止执行提交、工作区回滚或历史变更类 Git 命令；请由主会话审查后执行。`,
       };
     }
-    if (P4_SUBAGENT_MUTATION_RE.test(scannedCmd)) {
+    if (scannedCommands.some((cmd) => P4_SUBAGENT_MUTATION_RE.test(cmd))) {
       return {
         block: true,
         reason: `子角色会话 "${ctx.roleId}" 禁止直接执行 Perforce 变更命令（p4 edit/add/revert/submit/sync 等）；所有 P4 检出与变更集管理由主会话合并器统一接管。`,
@@ -673,13 +813,17 @@ export function evaluateWorkerShellCommand(
   }
 
   if (!ctx.allowNestedDispatch) {
-    if (NESTED_HC_RUN_RE.test(scannedCmd) || NESTED_HERDR_OPEN_RE.test(scannedCmd)) {
+    if (
+      scannedCommands.some(
+        (cmd) => NESTED_HC_RUN_RE.test(cmd) || NESTED_HERDR_OPEN_RE.test(cmd),
+      )
+    ) {
       return {
         block: true,
         reason: `子角色会话 "${ctx.roleId}" 禁止嵌套派生或关闭分屏终端；如需额外角色支持请用 herdr_report 回报父会话。`,
       };
     }
-    if (HC_TERMINAL_CONTROL_RE.test(scannedCmd)) {
+    if (scannedCommands.some((cmd) => HC_TERMINAL_CONTROL_RE.test(cmd))) {
       return {
         block: true,
         reason: `子角色会话 "${ctx.roleId}" 禁止执行 hc kill/rm/interrupt 控制其它终端。`,
@@ -755,10 +899,14 @@ export function registerOrchestratorGuards(
     }
 
     // 3. Parent session single-writer collision lock
+    const hasActiveInprocWriter = Boolean(options?.hasActiveInprocWriter?.());
     const parentAddress = process.env.HC_TERMINAL_ID;
-    if (!parentAddress) return;
+    if (!parentAddress && !hasActiveInprocWriter) return;
 
-    if (options?.hasMaybeActiveChildren && !options.hasMaybeActiveChildren()) {
+    const shouldCheckPtyChildren =
+      Boolean(parentAddress) &&
+      (!options?.hasMaybeActiveChildren || options.hasMaybeActiveChildren());
+    if (!shouldCheckPtyChildren && !hasActiveInprocWriter) {
       return;
     }
 
@@ -771,32 +919,61 @@ export function registerOrchestratorGuards(
         return;
       }
 
-      const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
-      if (activeWriter) {
-        const label = activeWriter.name ?? activeWriter.address;
+      if (hasActiveInprocWriter) {
         return {
           block: true,
           reason:
-            `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在工作中，` +
-            `已拦截主会话并发修改文件。请先执行 hc wait ${label} 或 hc interrupt ${label}。`,
+            `单写者防撞锁：进程内可写子任务正在运行，` +
+            `已拦截主会话并发修改文件。请先等待其完成并合并。`,
         };
       }
-      return;
-    }
 
-    const parentCmd = extractShellCommand(event);
-    if (parentCmd) {
-      const scannedCmd = stripShellDataPayloads(parentCmd);
-      if (GIT_MUTATION_RE.test(scannedCmd) || P4_PARENT_COLLISION_RE.test(scannedCmd)) {
+      if (shouldCheckPtyChildren && parentAddress) {
         const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
         if (activeWriter) {
           const label = activeWriter.name ?? activeWriter.address;
           return {
             block: true,
             reason:
-              `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在修改工作区，` +
-              `已拦截主会话并发执行变更类 Git/P4 命令。请先等待其完成或执行 hc interrupt ${label}。`,
+              `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在工作中，` +
+              `已拦截主会话并发修改文件。请先执行 hc wait ${label} 或 hc interrupt ${label}。`,
           };
+        }
+      }
+      return;
+    }
+
+    const parentCmd = extractShellCommand(event);
+    if (parentCmd) {
+      const scannedCommands = collectScannedShellCommands(parentCmd);
+      const isMutatingParentShell = scannedCommands.some(
+        (cmd) =>
+          GIT_MUTATION_RE.test(cmd) ||
+          P4_PARENT_COLLISION_RE.test(cmd) ||
+          HC_FILE_MUTATION_RE.test(cmd) ||
+          COW_SHELL_TOOL_WRITE_RE.test(cmd) ||
+          COW_SHELL_REDIRECT_RE.test(cmd),
+      );
+      if (isMutatingParentShell) {
+        if (hasActiveInprocWriter) {
+          return {
+            block: true,
+            reason:
+              `单写者防撞锁：进程内可写子任务正在修改工作区，` +
+              `已拦截主会话并发执行变更类 Shell/Git/P4 命令。请先等待其完成并合并。`,
+          };
+        }
+        if (shouldCheckPtyChildren && parentAddress) {
+          const activeWriter = await findActiveWritableChild(pi, config, parentAddress);
+          if (activeWriter) {
+            const label = activeWriter.name ?? activeWriter.address;
+            return {
+              block: true,
+              reason:
+                `单写者防撞锁：可写子终端 "${label}" (${activeWriter.address}) 正在修改工作区，` +
+                `已拦截主会话并发执行变更类 Shell/Git/P4 命令。请先等待其完成或执行 hc interrupt ${label}。`,
+            };
+          }
         }
       }
     }

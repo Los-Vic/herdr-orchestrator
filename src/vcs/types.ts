@@ -58,6 +58,7 @@ export interface VcsCommitResult {
   createdChangelist?: boolean;
   modifiedFiles: string[];
   addedFiles: string[];
+  deletedFiles?: string[];
   reopenedFiles: string[];
   untrackedWrittenFiles: string[];
   warnings: string[];

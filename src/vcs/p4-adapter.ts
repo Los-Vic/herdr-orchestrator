@@ -156,12 +156,14 @@ export function checkMissingUnityMetaWarnings(
   changelistLabel?: string,
 ): string[] {
   const addedKeys = new Set(
-    mergedFiles.filter((f) => f.isNewFile).map((f) => normalizePathKey(f.absPath)),
+    mergedFiles
+      .filter((f) => f.isNewFile && !f.isDeleted)
+      .map((f) => normalizePathKey(f.absPath)),
   );
   const warnings: string[] = [];
 
   for (const f of mergedFiles) {
-    if (!f.isNewFile) continue;
+    if (!f.isNewFile || f.isDeleted) continue;
     const posixRel = f.relPath.replace(/\\/g, "/");
     if (posixRel.endsWith(".meta")) continue;
 
@@ -203,6 +205,23 @@ async function writeMergedFilesToDisk(
   }
 }
 
+async function deleteFilesFromDisk(
+  files: readonly MergedFileItem[],
+  forceUnlockReadOnly = true,
+): Promise<void> {
+  for (const f of files) {
+    if (!fs.existsSync(f.absPath)) continue;
+    if (forceUnlockReadOnly) {
+      try {
+        await fs.promises.chmod(f.absPath, 0o666);
+      } catch {
+        // ignore chmod errors on filesystems without mode support
+      }
+    }
+    await fs.promises.rm(f.absPath, { force: true });
+  }
+}
+
 export async function commitMergedFilesToPerforce(
   exec: VcsExecFn,
   mergedFiles: readonly MergedFileItem[],
@@ -214,6 +233,7 @@ export async function commitMergedFilesToPerforce(
       vcs: "perforce",
       modifiedFiles: [],
       addedFiles: [],
+      deletedFiles: [],
       reopenedFiles: [],
       untrackedWrittenFiles: [],
       warnings: [],
@@ -225,18 +245,29 @@ export async function commitMergedFilesToPerforce(
   const warnUnityMeta = p4Cfg.warnMissingUnityMeta ?? true;
   const rawClArg =
     options.changelist !== undefined ? String(options.changelist).trim() : undefined;
+  const isExplicitDefaultCl = Boolean(rawClArg && rawClArg.toLowerCase() === "default");
   const policy = p4Cfg.changelistPolicy ?? "isolated";
 
-  // Offline escape hatch: unlock local read-only bit and write directly without calling P4 Server
+  const deletedItems = mergedFiles.filter((f) => Boolean(f.isDeleted));
+  const existingItems = mergedFiles.filter(
+    (f) => !f.isDeleted && !f.isNewFile && fs.existsSync(f.absPath),
+  );
+  const newItems = mergedFiles.filter(
+    (f) => !f.isDeleted && (f.isNewFile || !fs.existsSync(f.absPath)),
+  );
+
+  // Offline escape hatch: unlock local read-only bit and write/delete directly without calling P4 Server
   if (policy === "offline" && !rawClArg) {
     try {
-      await writeMergedFilesToDisk(mergedFiles, true);
+      await writeMergedFilesToDisk([...existingItems, ...newItems], true);
+      await deleteFilesFromDisk(deletedItems, true);
     } catch (err) {
       return {
         ok: false,
         vcs: "perforce",
         modifiedFiles: [],
         addedFiles: [],
+        deletedFiles: [],
         reopenedFiles: [],
         untrackedWrittenFiles: [],
         warnings: [],
@@ -244,8 +275,9 @@ export async function commitMergedFilesToPerforce(
         errorMessage: err instanceof Error ? err.message : String(err),
       };
     }
-    const modifiedFiles = mergedFiles.filter((f) => !f.isNewFile).map((f) => f.relPath);
-    const addedFiles = mergedFiles.filter((f) => f.isNewFile).map((f) => f.relPath);
+    const modifiedFiles = existingItems.map((f) => f.relPath);
+    const addedFiles = newItems.map((f) => f.relPath);
+    const deletedFiles = deletedItems.map((f) => f.relPath);
     const warnings = [
       "已按 offline 策略本地解除只读位写入磁盘，连上 P4 后请执行 `p4 reconcile` 同步变更列表。",
       ...(warnUnityMeta ? checkMissingUnityMetaWarnings(mergedFiles) : []),
@@ -255,18 +287,20 @@ export async function commitMergedFilesToPerforce(
       vcs: "perforce",
       modifiedFiles,
       addedFiles,
+      deletedFiles,
       reopenedFiles: [],
       untrackedWrittenFiles: [],
       warnings,
     };
   }
 
-  const existingItems = mergedFiles.filter((f) => !f.isNewFile && fs.existsSync(f.absPath));
-  const newItems = mergedFiles.filter((f) => f.isNewFile || !fs.existsSync(f.absPath));
-
-  // Step 1: Batch `p4 -ztag fstat` pre-flight on existing files
+  // Step 1: Batch `p4 -ztag fstat` pre-flight on existing files and existing deleted targets
+  const fstatTargets = [
+    ...existingItems,
+    ...deletedItems.filter((f) => fs.existsSync(f.absPath)),
+  ];
   const fstatByKey = new Map<string, P4FstatRecord>();
-  for (const chunk of chunkArray(existingItems, P4_BATCH_CHUNK_SIZE)) {
+  for (const chunk of chunkArray(fstatTargets, P4_BATCH_CHUNK_SIZE)) {
     const escapedArgs = chunk.map((f) => escapeP4FileSpec(f.absPath));
     const res = await exec("p4", ["-ztag", "fstat", ...escapedArgs], {
       cwd: options.cwd,
@@ -281,6 +315,7 @@ export async function commitMergedFilesToPerforce(
         vcs: "perforce",
         modifiedFiles: [],
         addedFiles: [],
+        deletedFiles: [],
         reopenedFiles: [],
         untrackedWrittenFiles: [],
         warnings: [],
@@ -301,6 +336,10 @@ export async function commitMergedFilesToPerforce(
   const needsEditItems: MergedFileItem[] = [];
   const alreadyOpenedItems: Array<{ item: MergedFileItem; currentChange: string }> = [];
   const untrackedExistingItems: MergedFileItem[] = [];
+  const needsDeleteItems: MergedFileItem[] = [];
+  const revertBeforeDeleteItems: MergedFileItem[] = [];
+  const revertAddDeleteItems: MergedFileItem[] = [];
+  const untrackedDeletedItems: MergedFileItem[] = [];
 
   for (const item of existingItems) {
     const rec = fstatByKey.get(normalizePathKey(item.absPath));
@@ -327,6 +366,36 @@ export async function commitMergedFilesToPerforce(
     }
   }
 
+  for (const item of deletedItems) {
+    const rec = fstatByKey.get(normalizePathKey(item.absPath));
+    if (!rec || !rec.depotFile) {
+      untrackedDeletedItems.push(item);
+      continue;
+    }
+
+    const isExclusive = hasP4ExclusiveLockType(rec.headType);
+    const lockHolders = [...new Set([...(isExclusive ? rec.otherOpen : []), ...rec.otherLock])];
+    if (lockHolders.length > 0) {
+      exclusiveLocks.push({
+        file: item.relPath,
+        depotFile: rec.depotFile,
+        lockedBy: lockHolders,
+      });
+      continue;
+    }
+
+    if (rec.action === "add") {
+      revertAddDeleteItems.push(item);
+    } else if (rec.action === "edit") {
+      revertBeforeDeleteItems.push(item);
+      needsDeleteItems.push(item);
+    } else if (rec.action === "delete") {
+      // Already opened for delete; only ensure local file is removed
+    } else {
+      needsDeleteItems.push(item);
+    }
+  }
+
   if (exclusiveLocks.length > 0) {
     const lockLines = exclusiveLocks
       .map((l) => `${l.file} (locked by ${l.lockedBy.join(", ")})`)
@@ -336,6 +405,7 @@ export async function commitMergedFilesToPerforce(
       vcs: "perforce",
       modifiedFiles: [],
       addedFiles: [],
+      deletedFiles: [],
       reopenedFiles: [],
       untrackedWrittenFiles: [],
       warnings: [],
@@ -351,10 +421,11 @@ export async function commitMergedFilesToPerforce(
   const needsP4Cl =
     needsEditItems.length > 0 ||
     newItems.length > 0 ||
+    needsDeleteItems.length > 0 ||
     (rawClArg !== undefined && rawClArg !== "" && alreadyOpenedItems.length > 0);
 
   if (needsP4Cl) {
-    if (rawClArg && rawClArg.toLowerCase() === "default") {
+    if (isExplicitDefaultCl) {
       targetCl = undefined; // Default changelist
     } else if (rawClArg && rawClArg.toLowerCase() !== "new") {
       if (!/^\d+$/.test(rawClArg)) {
@@ -363,6 +434,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -382,6 +454,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -395,6 +468,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -416,6 +490,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -429,6 +504,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -452,6 +528,7 @@ export async function commitMergedFilesToPerforce(
           vcs: "perforce",
           modifiedFiles: [],
           addedFiles: [],
+          deletedFiles: [],
           reopenedFiles: [],
           untrackedWrittenFiles: [],
           warnings: [],
@@ -465,6 +542,7 @@ export async function commitMergedFilesToPerforce(
   }
 
   const clArgs = targetCl ? ["-c", targetCl] : [];
+  const warnings: string[] = [];
 
   // Step 3: Batch `p4 edit` unopened depot files (unlocks OS read-only bit cleanly)
   for (const chunk of chunkArray(needsEditItems, P4_BATCH_CHUNK_SIZE)) {
@@ -482,40 +560,122 @@ export async function commitMergedFilesToPerforce(
         createdChangelist,
         modifiedFiles: [],
         addedFiles: [],
+        deletedFiles: [],
         reopenedFiles: [],
         untrackedWrittenFiles: [],
-        warnings: [],
+        warnings,
         failureKind: "vcs_command_error",
         errorMessage: `执行 p4 edit 失败：${(editRes.stderr || editRes.stdout).trim()}`,
       };
     }
   }
 
-  // Reopen already-opened files ONLY when caller explicitly requested a specific target changelist
+  // Reopen already-opened files ONLY when caller explicitly requested a specific target changelist (or "default")
   const reopenedFiles: string[] = [];
-  if (rawClArg && targetCl) {
+  if (rawClArg && (targetCl || isExplicitDefaultCl)) {
+    const desiredCl = isExplicitDefaultCl ? "default" : targetCl!;
     const toReopen = alreadyOpenedItems
-      .filter((entry) => entry.currentChange !== targetCl)
+      .filter((entry) => entry.currentChange !== desiredCl)
       .map((entry) => entry.item);
     for (const chunk of chunkArray(toReopen, P4_BATCH_CHUNK_SIZE)) {
       const reopenRes = await exec(
         "p4",
-        ["reopen", "-c", targetCl, ...chunk.map((f) => escapeP4FileSpec(f.absPath))],
+        ["reopen", "-c", desiredCl, ...chunk.map((f) => escapeP4FileSpec(f.absPath))],
         { cwd: options.cwd, timeout, signal: options.signal },
       );
+      const reopenCombined = `${reopenRes.stdout}\n${reopenRes.stderr}`;
       if (reopenRes.code === 0) {
         reopenedFiles.push(...chunk.map((f) => f.relPath));
+      } else if (P4_AUTH_OR_NET_RE.test(reopenCombined)) {
+        return {
+          ok: false,
+          vcs: "perforce",
+          ...(targetCl ? { changelist: targetCl } : {}),
+          ...(createdChangelist ? { createdChangelist: true } : {}),
+          modifiedFiles: [],
+          addedFiles: [],
+          deletedFiles: [],
+          reopenedFiles,
+          untrackedWrittenFiles: [],
+          warnings,
+          failureKind: "auth_or_connection",
+          errorMessage: `Perforce 认证或连接失败（p4 reopen）：${(reopenRes.stderr || reopenRes.stdout).trim()}`,
+        };
+      } else {
+        warnings.push(
+          `部分已打开文件执行 p4 reopen -c ${desiredCl} 失败：${(reopenRes.stderr || reopenRes.stdout).trim()}`,
+        );
       }
     }
   }
 
-  // Step 4: Write all merged contents to disk
+  // Step 3b: Handle deleted files in Perforce (`p4 revert` for add/edit, then `p4 delete` for tracked files)
+  const revertTargets = [...revertAddDeleteItems, ...revertBeforeDeleteItems];
+  for (const chunk of chunkArray(revertTargets, P4_BATCH_CHUNK_SIZE)) {
+    const revertArgs = ["revert", "-k", ...chunk.map((f) => escapeP4FileSpec(f.absPath))];
+    const revertRes = await exec("p4", revertArgs, {
+      cwd: options.cwd,
+      timeout,
+      signal: options.signal,
+    });
+    if (revertRes.code !== 0) {
+      const revertCombined = `${revertRes.stdout}\n${revertRes.stderr}`;
+      return {
+        ok: false,
+        vcs: "perforce",
+        ...(targetCl ? { changelist: targetCl } : {}),
+        ...(createdChangelist ? { createdChangelist: true } : {}),
+        modifiedFiles: [],
+        addedFiles: [],
+        deletedFiles: [],
+        reopenedFiles,
+        untrackedWrittenFiles: [],
+        warnings,
+        failureKind: P4_AUTH_OR_NET_RE.test(revertCombined)
+          ? "auth_or_connection"
+          : "vcs_command_error",
+        errorMessage: `执行 p4 revert 失败：${(revertRes.stderr || revertRes.stdout).trim()}`,
+      };
+    }
+  }
+
+  for (const chunk of chunkArray(needsDeleteItems, P4_BATCH_CHUNK_SIZE)) {
+    const deleteArgs = ["delete", ...clArgs, ...chunk.map((f) => escapeP4FileSpec(f.absPath))];
+    const delRes = await exec("p4", deleteArgs, {
+      cwd: options.cwd,
+      timeout,
+      signal: options.signal,
+    });
+    if (delRes.code !== 0) {
+      const delCombined = `${delRes.stdout}\n${delRes.stderr}`;
+      return {
+        ok: false,
+        vcs: "perforce",
+        ...(targetCl ? { changelist: targetCl } : {}),
+        ...(createdChangelist ? { createdChangelist: true } : {}),
+        modifiedFiles: [],
+        addedFiles: [],
+        deletedFiles: [],
+        reopenedFiles,
+        untrackedWrittenFiles: [],
+        warnings,
+        failureKind: P4_AUTH_OR_NET_RE.test(delCombined)
+          ? "auth_or_connection"
+          : "vcs_command_error",
+        errorMessage: `执行 p4 delete 失败：${(delRes.stderr || delRes.stdout).trim()}`,
+      };
+    }
+  }
+
+  // Step 4: Write all merged contents to disk and remove deleted/untracked-deleted local files
   try {
     await writeMergedFilesToDisk(untrackedExistingItems, true);
     await writeMergedFilesToDisk(
       [...needsEditItems, ...alreadyOpenedItems.map((a) => a.item), ...newItems],
       false,
     );
+    await deleteFilesFromDisk(untrackedDeletedItems, true);
+    await deleteFilesFromDisk(deletedItems, true);
   } catch (err) {
     return {
       ok: false,
@@ -524,16 +684,16 @@ export async function commitMergedFilesToPerforce(
       createdChangelist,
       modifiedFiles: [],
       addedFiles: [],
+      deletedFiles: [],
       reopenedFiles,
       untrackedWrittenFiles: [],
-      warnings: [],
+      warnings,
       failureKind: "io_error",
       errorMessage: `写入工作区文件失败：${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
   // Step 5: Batch `p4 add -f` newly created files (after writing to disk)
-  const warnings: string[] = [];
   for (const chunk of chunkArray(newItems, P4_BATCH_CHUNK_SIZE)) {
     const addArgs = ["add", "-f", ...clArgs, ...chunk.map((f) => f.absPath)];
     const addRes = await exec("p4", addArgs, {
@@ -542,6 +702,23 @@ export async function commitMergedFilesToPerforce(
       signal: options.signal,
     });
     if (addRes.code !== 0) {
+      const addCombined = `${addRes.stdout}\n${addRes.stderr}`;
+      if (P4_AUTH_OR_NET_RE.test(addCombined)) {
+        return {
+          ok: false,
+          vcs: "perforce",
+          ...(targetCl ? { changelist: targetCl } : {}),
+          ...(createdChangelist ? { createdChangelist: true } : {}),
+          modifiedFiles: [],
+          addedFiles: [],
+          deletedFiles: [],
+          reopenedFiles,
+          untrackedWrittenFiles: [],
+          warnings,
+          failureKind: "auth_or_connection",
+          errorMessage: `Perforce 认证或连接失败（p4 add）：${(addRes.stderr || addRes.stdout).trim()}`,
+        };
+      }
       warnings.push(
         `部分新增文件执行 p4 add 返回非零状态（文件已写入磁盘）：${(addRes.stderr || addRes.stdout).trim()}`,
       );
@@ -562,6 +739,7 @@ export async function commitMergedFilesToPerforce(
       ...alreadyOpenedItems.map((a) => a.item.relPath),
     ],
     addedFiles: newItems.map((f) => f.relPath),
+    deletedFiles: deletedItems.map((f) => f.relPath),
     reopenedFiles,
     untrackedWrittenFiles: untrackedExistingItems.map((f) => f.relPath),
     warnings,
@@ -585,20 +763,26 @@ export async function commitMergedFiles(
       vcs: detected.kind,
       modifiedFiles: [],
       addedFiles: [],
+      deletedFiles: [],
       reopenedFiles: [],
       untrackedWrittenFiles: [],
       warnings: [],
     };
   }
 
+  const deletedItems = mergedFiles.filter((f) => Boolean(f.isDeleted));
+  const writeItems = mergedFiles.filter((f) => !f.isDeleted);
+
   try {
-    await writeMergedFilesToDisk(mergedFiles, false);
+    await writeMergedFilesToDisk(writeItems, false);
+    await deleteFilesFromDisk(deletedItems, true);
   } catch (err) {
     return {
       ok: false,
       vcs: detected.kind,
       modifiedFiles: [],
       addedFiles: [],
+      deletedFiles: [],
       reopenedFiles: [],
       untrackedWrittenFiles: [],
       warnings: [],
@@ -610,8 +794,9 @@ export async function commitMergedFiles(
   return {
     ok: true,
     vcs: detected.kind,
-    modifiedFiles: mergedFiles.filter((f) => !f.isNewFile).map((f) => f.relPath),
-    addedFiles: mergedFiles.filter((f) => f.isNewFile).map((f) => f.relPath),
+    modifiedFiles: writeItems.filter((f) => !f.isNewFile).map((f) => f.relPath),
+    addedFiles: writeItems.filter((f) => f.isNewFile).map((f) => f.relPath),
+    deletedFiles: deletedItems.map((f) => f.relPath),
     reopenedFiles: [],
     untrackedWrittenFiles: [],
     warnings: [],

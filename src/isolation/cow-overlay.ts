@@ -88,6 +88,8 @@ export interface OverlayEntry {
   /** Latest content written by this worker */
   currentBuffer: Buffer;
   currentSha256: string;
+  /** True when this entry represents a deleted file tombstone */
+  deleted?: boolean;
 }
 
 export function sha256Hex(buf: Buffer): string {
@@ -113,12 +115,30 @@ function isRelInside(rel: string): boolean {
   );
 }
 
-function resolveExistingAncestorRealpath(absPath: string, depth = 0): string {
+function createEnoentError(absPath: string, syscall: string): NodeJS.ErrnoException {
+  const err = new Error(
+    `ENOENT: no such file or directory, ${syscall} '${absPath}'`,
+  ) as NodeJS.ErrnoException;
+  err.code = "ENOENT";
+  err.syscall = syscall;
+  err.path = absPath;
+  return err;
+}
+
+function resolveExistingAncestorRealpath(
+  absPath: string,
+  depth = 0,
+  useNative = false,
+): string {
   if (depth > 32) {
     const err = new Error(`Too many levels of symbolic links: ${absPath}`) as NodeJS.ErrnoException;
     err.code = "ELOOP";
     throw err;
   }
+  const realpathFn =
+    useNative && typeof fs.realpathSync.native === "function"
+      ? fs.realpathSync.native
+      : fs.realpathSync;
   const missingSegments: string[] = [];
   let cur = path.resolve(absPath);
   while (true) {
@@ -142,19 +162,19 @@ function resolveExistingAncestorRealpath(absPath: string, depth = 0): string {
     let realBase: string;
     if (st.isSymbolicLink()) {
       try {
-        realBase = fs.realpathSync(cur);
+        realBase = realpathFn(cur);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === "ENOENT") {
           const linkTarget = fs.readlinkSync(cur);
           const resolvedTarget = path.resolve(path.dirname(cur), linkTarget);
-          realBase = resolveExistingAncestorRealpath(resolvedTarget, depth + 1);
+          realBase = resolveExistingAncestorRealpath(resolvedTarget, depth + 1, useNative);
         } else {
           throw err;
         }
       }
     } else {
-      realBase = fs.realpathSync(cur);
+      realBase = realpathFn(cur);
     }
 
     if (missingSegments.length === 0) {
@@ -169,11 +189,8 @@ export function isInsideWorkspace(cwd: string, targetAbs: string): boolean {
   const rootKey = normalizePathKey(cwd);
   const targetKey = normalizePathKey(targetAbs);
   const rel = path.relative(rootKey, targetKey);
-  if (!isRelInside(rel)) {
-    return false;
-  }
   if (!fs.existsSync(cwd)) {
-    return true;
+    return isRelInside(rel);
   }
   try {
     const realCwd = normalizePathKey(fs.realpathSync(path.resolve(cwd)));
@@ -182,6 +199,45 @@ export function isInsideWorkspace(cwd: string, targetAbs: string): boolean {
     return isRelInside(realRel);
   } catch {
     return false;
+  }
+}
+
+export function canonicalizeWorkspaceTarget(
+  cwd: string,
+  targetAbs: string,
+): { absPath: string; relPath: string } {
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedTarget = path.resolve(targetAbs);
+  if (!isInsideWorkspace(resolvedCwd, resolvedTarget)) {
+    throw new Error(
+      `Overlay 写入越界拦截：路径 "${resolvedTarget}" 超出当前工作区根目录 "${resolvedCwd}"。`,
+    );
+  }
+  if (!fs.existsSync(resolvedCwd)) {
+    const relFromLex = path.relative(resolvedCwd, resolvedTarget);
+    return {
+      absPath: resolvedTarget,
+      relPath: relFromLex.split(path.sep).join("/"),
+    };
+  }
+  try {
+    const realpathFn =
+      typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
+    const realCwd = realpathFn(resolvedCwd);
+    const realTarget = resolveExistingAncestorRealpath(resolvedTarget, 0, true);
+    let relFromReal = path.relative(realCwd, realTarget);
+    if (!isRelInside(relFromReal)) {
+      relFromReal = path.relative(normalizePathKey(realCwd), normalizePathKey(realTarget));
+    }
+    const absPath = relFromReal === "" ? resolvedCwd : path.join(resolvedCwd, relFromReal);
+    const relPath = relFromReal.split(path.sep).join("/");
+    return { absPath, relPath };
+  } catch {
+    const relFromLex = path.relative(resolvedCwd, resolvedTarget);
+    return {
+      absPath: resolvedTarget,
+      relPath: relFromLex.split(path.sep).join("/"),
+    };
   }
 }
 
@@ -287,7 +343,13 @@ export class CowOverlay {
   }
 
   hasFile(absPath: string): boolean {
-    return this.entries.has(normalizePathKey(absPath));
+    const entry = this.entries.get(normalizePathKey(absPath));
+    return entry !== undefined && !entry.deleted;
+  }
+
+  hasDeletedFile(absPath: string): boolean {
+    const entry = this.entries.get(normalizePathKey(absPath));
+    return entry !== undefined && entry.deleted === true;
   }
 
   hasVirtualDir(absPath: string): boolean {
@@ -295,13 +357,7 @@ export class CowOverlay {
   }
 
   private assertInsideWorkspace(absPath: string): string {
-    const resolved = path.resolve(absPath);
-    if (!isInsideWorkspace(this.cwd, resolved)) {
-      throw new Error(
-        `Overlay 写入越界拦截：路径 "${resolved}" 超出当前工作区根目录 "${this.cwd}"。`,
-      );
-    }
-    return resolved;
+    return canonicalizeWorkspaceTarget(this.cwd, absPath).absPath;
   }
 
   recordDir(dirAbs: string): void {
@@ -321,6 +377,9 @@ export class CowOverlay {
     const resolved = path.resolve(absPath);
     const hit = this.entries.get(normalizePathKey(resolved));
     if (hit) {
+      if (hit.deleted) {
+        throw createEnoentError(resolved, "open");
+      }
       return Buffer.from(hit.currentBuffer);
     }
     return await fs.promises.readFile(resolved);
@@ -334,23 +393,27 @@ export class CowOverlay {
    */
   async accessReadable(absPath: string): Promise<void> {
     const resolved = path.resolve(absPath);
-    if (this.entries.has(normalizePathKey(resolved))) {
+    const hit = this.entries.get(normalizePathKey(resolved));
+    if (hit) {
+      if (hit.deleted) {
+        throw createEnoentError(resolved, "access");
+      }
       return;
     }
     await fs.promises.access(resolved, fs.constants.R_OK);
   }
 
   async writeFile(absPath: string, content: string): Promise<void> {
-    const resolved = this.assertInsideWorkspace(absPath);
-    const key = normalizePathKey(resolved);
+    const { absPath: canonicalAbs, relPath } = canonicalizeWorkspaceTarget(this.cwd, absPath);
+    const key = normalizePathKey(canonicalAbs);
 
     if (content.includes("\0")) {
       throw new Error(
-        `禁止通过文本工具向 "${path.basename(resolved)}" 写入包含 NUL 字节的二进制内容。`,
+        `禁止通过文本工具向 "${path.basename(canonicalAbs)}" 写入包含 NUL 字节的二进制内容。`,
       );
     }
 
-    const extBlock = checkBinaryGuard(resolved, null);
+    const extBlock = checkBinaryGuard(canonicalAbs, null);
     if (extBlock) {
       throw new Error(extBlock);
     }
@@ -366,8 +429,8 @@ export class CowOverlay {
       formatting = existingEntry.formatting;
     } else {
       try {
-        baseBuffer = await fs.promises.readFile(resolved);
-        const binaryReason = checkBinaryGuard(resolved, baseBuffer);
+        baseBuffer = await fs.promises.readFile(canonicalAbs);
+        const binaryReason = checkBinaryGuard(canonicalAbs, baseBuffer);
         if (binaryReason) {
           throw new Error(binaryReason);
         }
@@ -387,7 +450,7 @@ export class CowOverlay {
       }
     }
 
-    this.recordDir(path.dirname(resolved));
+    this.recordDir(path.dirname(canonicalAbs));
 
     const currentBuffer =
       baseBuffer !== null
@@ -403,15 +466,107 @@ export class CowOverlay {
 
     this.entries.set(key, {
       key,
-      absPath: resolved,
-      relPath: toPosixRelPath(this.cwd, resolved),
+      absPath: canonicalAbs,
+      relPath,
       workerId: this.workerId,
       baseBuffer,
       baseSha256,
       formatting,
       currentBuffer,
       currentSha256,
+      deleted: false,
     });
+  }
+
+  async deleteFile(absPath: string): Promise<void> {
+    const { absPath: canonicalAbs, relPath } = canonicalizeWorkspaceTarget(this.cwd, absPath);
+    const key = normalizePathKey(canonicalAbs);
+    const existingEntry = this.entries.get(key);
+
+    if (existingEntry && existingEntry.baseBuffer === null) {
+      this.entries.delete(key);
+      return;
+    }
+
+    let baseBuffer: Buffer;
+    let baseSha256: string;
+    let formatting: FileFormattingMeta;
+
+    if (existingEntry && existingEntry.baseBuffer !== null) {
+      baseBuffer = existingEntry.baseBuffer;
+      baseSha256 = existingEntry.baseSha256 ?? sha256Hex(baseBuffer);
+      formatting = existingEntry.formatting;
+    } else {
+      try {
+        baseBuffer = await fs.promises.readFile(canonicalAbs);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          throw createEnoentError(canonicalAbs, "unlink");
+        }
+        throw err;
+      }
+      const binaryReason = checkBinaryGuard(canonicalAbs, baseBuffer);
+      if (binaryReason) {
+        throw new Error(binaryReason);
+      }
+      baseSha256 = sha256Hex(baseBuffer);
+      formatting = detectBufferFormatting(baseBuffer);
+    }
+
+    this.entries.set(key, {
+      key,
+      absPath: canonicalAbs,
+      relPath,
+      workerId: this.workerId,
+      baseBuffer,
+      baseSha256,
+      formatting,
+      currentBuffer: Buffer.alloc(0),
+      currentSha256: "",
+      deleted: true,
+    });
+  }
+
+  async moveFile(fromAbs: string, toAbs: string): Promise<void> {
+    const from = canonicalizeWorkspaceTarget(this.cwd, fromAbs);
+    const to = canonicalizeWorkspaceTarget(this.cwd, toAbs);
+    const fromKey = normalizePathKey(from.absPath);
+    const toKey = normalizePathKey(to.absPath);
+
+    if (fromKey === toKey && path.resolve(fromAbs) === path.resolve(toAbs)) {
+      return;
+    }
+
+    const buf = await this.readFile(from.absPath);
+    const srcBinaryReason = checkBinaryGuard(from.absPath, buf);
+    if (srcBinaryReason) {
+      throw new Error(srcBinaryReason);
+    }
+    const dstBinaryReason = checkBinaryGuard(to.absPath, buf);
+    if (dstBinaryReason) {
+      throw new Error(dstBinaryReason);
+    }
+
+    const existingFrom = this.entries.get(fromKey);
+    const srcFormatting = existingFrom ? existingFrom.formatting : detectBufferFormatting(buf);
+    const text = decodeBufferToText(buf);
+
+    if (fromKey === toKey) {
+      await this.deleteFile(from.absPath);
+      await this.writeFile(toAbs, text);
+      return;
+    }
+
+    await this.writeFile(to.absPath, text);
+    const toEntry = this.entries.get(toKey);
+    if (toEntry && toEntry.baseBuffer === null) {
+      const encoded = encodeWithFormatting(text, srcFormatting);
+      toEntry.formatting = srcFormatting;
+      toEntry.currentBuffer = encoded;
+      toEntry.currentSha256 = sha256Hex(encoded);
+    }
+    await this.deleteFile(from.absPath);
   }
 
   createToolOperations(): OverlayToolOperationsSet {
@@ -425,7 +580,9 @@ export class CowOverlay {
     const exists = async (absPath: string): Promise<boolean> => {
       const resolved = path.resolve(absPath);
       const key = normalizePathKey(resolved);
-      if (this.entries.has(key) || this.virtualDirs.has(key)) return true;
+      const hit = this.entries.get(key);
+      if (hit) return !hit.deleted;
+      if (this.virtualDirs.has(key)) return true;
       try {
         await fs.promises.access(resolved, fs.constants.F_OK);
         return true;
@@ -437,7 +594,11 @@ export class CowOverlay {
     const stat = async (absPath: string): Promise<{ isDirectory: () => boolean }> => {
       const resolved = path.resolve(absPath);
       const key = normalizePathKey(resolved);
-      if (this.entries.has(key)) {
+      const hit = this.entries.get(key);
+      if (hit) {
+        if (hit.deleted) {
+          throw createEnoentError(resolved, "stat");
+        }
         return { isDirectory: () => false };
       }
       if (this.virtualDirs.has(key)) {
@@ -450,11 +611,27 @@ export class CowOverlay {
     const readdir = async (absPath: string): Promise<string[]> => {
       const resolved = path.resolve(absPath);
       const dirKey = normalizePathKey(resolved);
-      const names = new Set<string>();
+      const deletedNames = new Set<string>();
+      for (const entry of this.entries.values()) {
+        if (entry.deleted && normalizePathKey(path.dirname(entry.absPath)) === dirKey) {
+          const base = path.basename(entry.absPath);
+          deletedNames.add(process.platform === "win32" ? base.toLowerCase() : base);
+        }
+      }
+
+      const nameMap = new Map<string, string>();
+      const addName = (name: string) => {
+        const key = process.platform === "win32" ? name.toLowerCase() : name;
+        nameMap.set(key, name);
+      };
 
       try {
         const diskEntries = await fs.promises.readdir(resolved);
-        for (const name of diskEntries) names.add(name);
+        for (const name of diskEntries) {
+          const cmpKey = process.platform === "win32" ? name.toLowerCase() : name;
+          if (deletedNames.has(cmpKey)) continue;
+          addName(name);
+        }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code !== "ENOENT" || !this.virtualDirs.has(dirKey)) {
@@ -463,17 +640,18 @@ export class CowOverlay {
       }
 
       for (const entry of this.entries.values()) {
+        if (entry.deleted) continue;
         if (normalizePathKey(path.dirname(entry.absPath)) === dirKey) {
-          names.add(path.basename(entry.absPath));
+          addName(path.basename(entry.absPath));
         }
       }
       for (const vdir of this.virtualDirs) {
         if (vdir !== dirKey && normalizePathKey(path.dirname(vdir)) === dirKey) {
-          names.add(path.basename(vdir));
+          addName(path.basename(vdir));
         }
       }
 
-      return Array.from(names).sort();
+      return Array.from(nameMap.values()).sort();
     };
 
     return {

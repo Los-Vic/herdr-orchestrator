@@ -2941,7 +2941,7 @@ describe("herdr_report and inline batch convergence (v0.5.0)", () => {
       "read,herdr_report",
     );
     assert.equal(resolveCliToolsArg(["-ask_user"]), "-ask_user");
-    assert.equal(resolveCliToolsArg(["read", "-herdr_report"]), "read,-herdr_report");
+    assert.equal(resolveCliToolsArg(["read", "-herdr_report"]), "read");
   });
 
   it("registers terminating herdr_report in sub-agent sessions (inline vs async send, preserving raw backticks/$vars)", async () => {
@@ -5187,5 +5187,433 @@ describe("safeReportStem collision prevention", () => {
     assert.match(colon, /^a_b_[0-9a-f]{40}$/);
     assert.match(slash, /^a_b_[0-9a-f]{40}$/);
     assert.match(underscore, /^a_b_[0-9a-f]{40}$/);
+  });
+});
+
+describe("shell guard hardening regressions", () => {
+  it("blocks shell writes for read-only workers, subshells/blocks, and nested shell payloads", async () => {
+    const { evaluateWorkerShellCommand } = await import("../src/guards.ts");
+
+    const readonlyCtx = {
+      roleId: "scout",
+      writable: false,
+      isolation: "none" as const,
+      allowGitCommit: false,
+    };
+    const overlayCtx = {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay" as const,
+      allowGitCommit: false,
+    };
+
+    // 1. Read-only role blocks redirections and destructive shell tools
+    for (const cmd of [
+      "echo x > a.ts",
+      "rm -rf src",
+      "sed -i 's/a/b/' a.ts",
+    ]) {
+      const res = evaluateWorkerShellCommand(cmd, readonlyCtx);
+      assert.equal(res?.block, true, `expected read-only guard to block: ${cmd}`);
+    }
+    assert.equal(evaluateWorkerShellCommand("echo hi > /dev/null", readonlyCtx), undefined);
+    assert.equal(evaluateWorkerShellCommand("git status", readonlyCtx), undefined);
+
+    // 2. Subshell (...) and brace block { ...; }
+    for (const cmd of [
+      "(git reset --hard)",
+      "{ rm -rf src; }",
+      "(p4 revert //...)",
+      "(hc kill t1)",
+    ]) {
+      const res = evaluateWorkerShellCommand(cmd, overlayCtx);
+      assert.equal(res?.block, true, `expected subshell/block guard to block: ${cmd}`);
+    }
+
+    // 3. Nested shell payloads (-c / -Command / /c) under worker guard & parent delegation guard
+    const dangerousNested = [
+      'bash -c "rm -rf src"',
+      'sh -c "git clean -fd"',
+      'pwsh -Command "Remove-Item a.ts"',
+      'cmd /c "del a.ts"',
+    ];
+    const delegationCfg = {
+      policy: "strict" as const,
+      delegateTiers: ["plan"],
+      intentKeywords: ["dispatch"],
+      allowPaths: ["notes/**"],
+      blockShellWrites: true,
+    };
+    const guardConfig = {
+      ...loadHarnessConfig(process.cwd()),
+      orchestrator: delegationCfg,
+    };
+    const lockedState = {
+      locked: true,
+      policy: "strict" as const,
+      trigger: "strict" as const,
+    };
+    for (const cmd of dangerousNested) {
+      const wRes = evaluateWorkerShellCommand(cmd, overlayCtx);
+      assert.equal(wRes?.block, true, `expected worker guard to block nested: ${cmd}`);
+    }
+    // Parent delegation guard exempts git commands by design, while blocking nested shell file writes
+    for (const cmd of [
+      'bash -c "rm -rf src"',
+      'pwsh -Command "Remove-Item a.ts"',
+      'cmd /c "del a.ts"',
+    ]) {
+      const pRes = evaluateParentDelegationGuard({
+        cwd: process.cwd(),
+        config: guardConfig,
+        delegationState: lockedState,
+        toolName: "bash",
+        input: { command: cmd },
+      });
+      assert.equal(pRes?.block, true, `expected parent delegation guard to block nested: ${cmd}`);
+    }
+
+    // Safe nested shell command is allowed
+    assert.equal(evaluateWorkerShellCommand('bash -c "git status && ls"', overlayCtx), undefined);
+    assert.equal(
+      evaluateParentDelegationGuard({
+        cwd: process.cwd(),
+        config: guardConfig,
+        delegationState: lockedState,
+        toolName: "bash",
+        input: { command: 'bash -c "git status && ls"' },
+      }),
+      undefined,
+    );
+  });
+
+  it("blocks parent bash redirection/write when hasActiveInprocWriter() is true", async () => {
+    const cwd = makeTempDir("herdr-inproc-lock-cwd-");
+    const prevHc = process.env.HC_TERMINAL_ID;
+    delete process.env.HC_TERMINAL_ID;
+
+    const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any> | any>>();
+    const pi: any = {
+      on: (event: string, fn: any) => {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    };
+
+    try {
+      let writerActive = true;
+      registerOrchestratorGuards(pi, null, {
+        hasActiveInprocWriter: () => writerActive,
+      });
+
+      const toolCall = handlers.get("tool_call")![0];
+      const ctx = { cwd };
+
+      const blockedRedir = await toolCall(
+        { toolName: "bash", input: { command: "echo x > src/a.ts" } },
+        ctx,
+      );
+      assert.equal(blockedRedir?.block, true);
+
+      const blockedRm = await toolCall(
+        { toolName: "bash", input: { command: "rm -rf src" } },
+        ctx,
+      );
+      assert.equal(blockedRm?.block, true);
+
+      const allowedRead = await toolCall(
+        { toolName: "bash", input: { command: "git status" } },
+        ctx,
+      );
+      assert.equal(allowedRead, undefined);
+
+      writerActive = false;
+      const allowedAfterDone = await toolCall(
+        { toolName: "bash", input: { command: "echo x > src/a.ts" } },
+        ctx,
+      );
+      assert.equal(allowedAfterDone, undefined);
+    } finally {
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+});
+
+describe("matchesOrchestratorIntent precision regressions", () => {
+  const keywords = ["派发", "dispatch", "delegate", "herdr_dispatch"];
+
+  it("rejects paths, identifiers, backtick code, C# delegate syntax, and negations", () => {
+    const negatives = [
+      "请查看 src/scheduler/v2-dispatcher.ts 的逻辑",
+      "检查 useDispatch 和 dispatchEvent 钩子",
+      "解释 MulticastDelegate 类型",
+      "不要直接调用 `herdr_dispatch` 工具",
+      "C# 里 public delegate void Handler() 是什么",
+      "不要派发子agent，直接改",
+      "don't delegate this task, do it inline",
+    ];
+    for (const prompt of negatives) {
+      assert.equal(
+        matchesOrchestratorIntent(prompt, keywords),
+        null,
+        `expected NO match for: ${prompt}`,
+      );
+    }
+  });
+
+  it("still matches genuine positive delegation requests", () => {
+    assert.ok(matchesOrchestratorIntent("请派发任务", keywords));
+    assert.ok(matchesOrchestratorIntent("dispatch implementer to fix tests", keywords));
+  });
+});
+
+describe("resolveCliToolsArg normalization & /roles edit v2 fields", () => {
+  it("normalizes mixed +name / -name modifiers without leaking modifier tokens", () => {
+    const removed = resolveCliToolsArg(["read", "bash", "-herdr_report"]);
+    assert.equal(removed, "read,bash");
+    assert.ok(!removed!.split(",").some((t) => t.startsWith("-") || t.startsWith("+")));
+
+    const mixed = resolveCliToolsArg(["read", "+grep", "-bash"]);
+    assert.equal(mixed, "read,grep,herdr_report");
+    assert.ok(!mixed!.split(",").some((t) => t.startsWith("-") || t.startsWith("+")));
+  });
+
+  it("edits runtime, isolation, verify, and maxRepairTurns via /roles edit menu", async () => {
+    const { registerRolesCommand } = await import("../src/roles-command.ts");
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-roles-v2-agent-");
+    const cwd = makeTempDir("herdr-roles-v2-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    invalidateHarnessConfigCache();
+
+    let rolesHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
+    const pi: any = {
+      registerCommand: (name: string, spec: any) => {
+        if (name === "roles") rolesHandler = spec.handler;
+      },
+    };
+    registerRolesCommand(pi);
+    assert.ok(rolesHandler);
+
+    const selectQueue: Array<(title: string, items: string[]) => string | undefined> = [
+      (_t, items) => items.find((i) => i.startsWith("implementer")),
+      (_t, items) => items.find((i) => /项目|project/i.test(i)) ?? items[0],
+      (_t, items) => items.find((i) => i.startsWith("运行引擎 (runtime):")),
+      () => "inproc",
+      (_t, items) => items.find((i) => i.startsWith("写入隔离 (isolation):")),
+      () => "overlay",
+      (_t, items) => items.find((i) => i.startsWith("验证门禁 (verify):")),
+      (_t, items) => items.find((i) => i.startsWith("修复重试轮数 (maxRepairTurns):")),
+      (_t, items) => items.find((i) => i.includes("保存")),
+    ];
+    const inputQueue = ["npm test ;; npm run lint", "3"];
+    const notifications: string[] = [];
+
+    const ctx: any = {
+      cwd,
+      hasUI: true,
+      ui: {
+        select: async (title: string, items: string[]) => {
+          const fn = selectQueue.shift();
+          return fn ? fn(title, items) : undefined;
+        },
+        input: async () => inputQueue.shift(),
+        notify: (msg: string) => notifications.push(msg),
+      },
+    };
+
+    try {
+      await rolesHandler!("edit", ctx);
+      invalidateHarnessConfigCache();
+      const cfg = loadHarnessConfig(cwd);
+      assert.equal(cfg.roles.implementer.runtime, "inproc");
+      assert.equal(cfg.roles.implementer.isolation, "overlay");
+      assert.deepEqual(cfg.roles.implementer.verify, ["npm test", "npm run lint"]);
+      assert.equal(cfg.roles.implementer.maxRepairTurns, 3);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      invalidateHarnessConfigCache();
+    }
+  });
+});
+
+describe("PTY continueSession:false /new reset & reapFinishedWorkersWithRemaining", () => {
+  it("reapFinishedWorkersWithRemaining calls hc ls once and returns both reaped and remaining", async () => {
+    const { reapFinishedWorkersWithRemaining } = await import("../src/herdr-cli.ts");
+    let lsCalls = 0;
+    const killed: string[] = [];
+    const details: Record<string, Record<string, unknown>> = {
+      "t-done": {
+        address: "t-done",
+        name: "w-done",
+        parent: "t-parent",
+        state: "live",
+        status: "idle",
+        turn: 1,
+        labels: {
+          "orchestrator.parent": "t-parent",
+          "orchestrator.role": "scout",
+        },
+      },
+      "t-busy": {
+        address: "t-busy",
+        name: "w-busy",
+        parent: "t-parent",
+        state: "live",
+        status: "working",
+        turn: 2,
+        labels: {
+          "orchestrator.parent": "t-parent",
+          "orchestrator.role": "implementer",
+        },
+      },
+    };
+
+    const pi: any = {
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "ls") {
+          lsCalls++;
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              terminals: [
+                { address: "t-done" },
+                { address: "t-busy" },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          const detail = details[args[1]];
+          return detail
+            ? { code: 0, stdout: JSON.stringify(detail), stderr: "" }
+            : { code: 1, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "hc" && args[0] === "kill") {
+          killed.push(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const res = await reapFinishedWorkersWithRemaining(pi, "t-parent", true, {
+      minTurnByAddress: new Map([["t-done", 0]]),
+    });
+    assert.equal(lsCalls, 1);
+    assert.deepEqual(res.reaped, ["w-done"]);
+    assert.deepEqual(killed, ["t-done"]);
+    assert.deepEqual(res.remaining.map((c) => c.address), ["t-busy"]);
+  });
+
+  it("resets initialTurn to 0 after /new on reused turn:5 terminal so turn:1 idle is reaped", async () => {
+    const prevHc = process.env.HC_TERMINAL_ID;
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-new-reset-agent-");
+    const cwd = makeTempDir("herdr-new-reset-cwd-");
+    process.env.HC_TERMINAL_ID = "t-parent";
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    invalidateHarnessConfigCache();
+
+    let terminalTurn = 5;
+    let terminalStatus = "idle";
+    let sentNew = false;
+    const killed: string[] = [];
+    let dispatchTool: any;
+
+    const getDetail = () => ({
+      address: "t-reuse",
+      name: "scout-t-parent",
+      parent: "t-parent",
+      state: "live",
+      status: terminalStatus,
+      turn: terminalTurn,
+      labels: {
+        "orchestrator.parent": "t-parent",
+        "orchestrator.role": "scout",
+      },
+    });
+
+    const pi: any = {
+      registerFlag: () => {},
+      registerCommand: () => {},
+      on: () => {},
+      registerTool: (t: any) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      getThinkingLevel: () => "medium",
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" && args[0] === "ls") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ terminals: [{ address: "t-reuse" }] }),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          return {
+            code: 0,
+            stdout: JSON.stringify(getDetail()),
+            stderr: "",
+          };
+        }
+        if (cmd === "hc" && args[0] === "send") {
+          const dashIdx = args.indexOf("--");
+          const msg = (dashIdx >= 0 ? args.slice(dashIdx + 1) : args.slice(2)).join(" ").trim();
+          if (msg === "/new") {
+            sentNew = true;
+            terminalTurn = 0;
+            terminalStatus = "idle";
+          } else {
+            terminalTurn = 1;
+            terminalStatus = "idle";
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "wait") {
+          return { code: 0, stdout: JSON.stringify(getDetail()), stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "read") {
+          return { code: 0, stdout: "done", stderr: "" };
+        }
+        if (cmd === "hc" && args[0] === "kill") {
+          killed.push(args[1]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    try {
+      herdrOrchestrator(pi, { deferredReapDelaysMs: [] });
+      assert.ok(dispatchTool);
+
+      const res = await dispatchTool.execute(
+        "d-reset",
+        { role: "scout", task: "inspect", wait: true, continueSession: false },
+        undefined,
+        undefined,
+        {
+          cwd,
+          hasUI: false,
+          model: { provider: "mock", id: "m-fast" },
+          ui: { setStatus: () => {}, notify: () => {} },
+        },
+      );
+      assert.equal(sentNew, true);
+      assert.equal(res.details.status, "completed");
+      assert.ok(killed.includes("t-reuse"));
+    } finally {
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      invalidateHarnessConfigCache();
+    }
   });
 });

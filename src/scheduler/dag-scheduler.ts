@@ -315,9 +315,13 @@ export async function executeDag<TMeta, TResult>(
       if (visited.has(depId)) continue;
       visited.add(depId);
       if (uncommittedIds.has(depId)) return true;
-      if (stateById.get(depId) !== "completed") {
+      const depState = stateById.get(depId);
+      if (depState !== "completed") {
         const depNode = nodeById.get(depId);
         if (depNode) {
+          if (uncommittedWave.length > 0 && depNode.writable && !depNode.usesOverlay) {
+            return true;
+          }
           for (const ancestorId of depNode.dependsOn) {
             if (!visited.has(ancestorId)) stack.push(ancestorId);
           }
@@ -361,7 +365,45 @@ export async function executeDag<TMeta, TResult>(
 
     try {
       if (options.flushOverlayWave) {
-        const flushRes = await options.flushOverlayWave(waveToFlush, options.signal);
+        let flushRes: FlushWaveOutcome;
+        try {
+          flushRes = await options.flushOverlayWave(waveToFlush, options.signal);
+        } catch (err) {
+          if (options.signal?.aborted) {
+            for (const item of waveToFlush) {
+              stateById.set(item.node.id, "aborted");
+              const existing = outcomesById.get(item.node.id);
+              outcomesById.set(item.node.id, {
+                id: item.node.id,
+                role: item.node.role,
+                status: "aborted",
+                report: item.report,
+                error: "Aborted during overlay flush/verify",
+                result: existing?.result ?? item.result,
+              });
+            }
+            propagateSkips();
+            emitSnapshot();
+            return true;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          flushError = msg || "Overlay 合并或落盘失败。";
+          for (const item of waveToFlush) {
+            stateById.set(item.node.id, "failed");
+            const existing = outcomesById.get(item.node.id);
+            outcomesById.set(item.node.id, {
+              id: item.node.id,
+              role: item.node.role,
+              status: "failed",
+              report: item.report,
+              error: flushError,
+              result: existing?.result ?? item.result,
+            });
+          }
+          propagateSkips();
+          emitSnapshot();
+          return true;
+        }
         wavesFlushed += 1;
         if (flushRes.changelist) lastChangelist = flushRes.changelist;
         if (flushRes.bundleId) lastBundleId = flushRes.bundleId;
@@ -479,8 +521,10 @@ export async function executeDag<TMeta, TResult>(
       emitSnapshot();
 
       const interpolatedTask = interpolateDagTask(n.task, reportsById);
+      let settledSync = false;
       const p = (async () => {
         try {
+          await Promise.resolve();
           const execOut = await options.executeNode(n, interpolatedTask, options.signal);
           reportsById.set(n.id, execOut.report);
 
@@ -532,12 +576,15 @@ export async function executeDag<TMeta, TResult>(
             error: msg,
           });
         } finally {
+          settledSync = true;
           runningPromises.delete(n.id);
           emitSnapshot();
         }
       })();
 
-      runningPromises.set(n.id, p);
+      if (!settledSync) {
+        runningPromises.set(n.id, p);
+      }
     }
 
     if (runningPromises.size > 0) {

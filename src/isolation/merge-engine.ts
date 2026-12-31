@@ -40,6 +40,7 @@ export interface MergedFileItem {
   absPath: string;
   relPath: string;
   isNewFile: boolean;
+  isDeleted?: boolean;
   baseBuffer: Buffer | null;
   baseSha256: string | null;
   mergedBuffer: Buffer;
@@ -469,6 +470,79 @@ export function mergeThreeWayText(
 }
 
 /**
+ * Compresses oversized conflict previews by extracting only `<<<<<<< ... >>>>>>>`
+ * conflict blocks with surrounding context lines, bounded by `maxChars`.
+ */
+export function extractConflictExcerpt(
+  mergedText: string,
+  contextLines = 5,
+  maxChars = 4000,
+): string {
+  if (mergedText.length <= 2000 && mergedText.length <= maxChars) {
+    return mergedText;
+  }
+
+  const lines = mergedText.split("\n");
+  const blocks: Array<[number, number]> = [];
+  let inBlock = false;
+  let blockStart = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inBlock && line.startsWith("<<<<<<< ")) {
+      inBlock = true;
+      blockStart = i;
+    } else if (inBlock && line.startsWith(">>>>>>> ")) {
+      const start = Math.max(0, blockStart - contextLines);
+      const end = Math.min(lines.length - 1, i + contextLines);
+      if (blocks.length > 0 && start <= blocks[blocks.length - 1][1] + 1) {
+        blocks[blocks.length - 1][1] = Math.max(blocks[blocks.length - 1][1], end);
+      } else {
+        blocks.push([start, end]);
+      }
+      inBlock = false;
+      blockStart = -1;
+    }
+  }
+
+  if (inBlock && blockStart >= 0) {
+    const start = Math.max(0, blockStart - contextLines);
+    const end = lines.length - 1;
+    if (blocks.length > 0 && start <= blocks[blocks.length - 1][1] + 1) {
+      blocks[blocks.length - 1][1] = Math.max(blocks[blocks.length - 1][1], end);
+    } else {
+      blocks.push([start, end]);
+    }
+  }
+
+  if (blocks.length === 0) {
+    return mergedText.length <= maxChars
+      ? mergedText
+      : `${mergedText.slice(0, Math.max(0, maxChars - 16))}\n... (truncated)`;
+  }
+
+  const excerpts = blocks.map(([s, e]) => lines.slice(s, e + 1).join("\n"));
+  const joined = excerpts.join("\n...\n");
+  if (joined.length <= maxChars) {
+    return joined;
+  }
+
+  // If a single excerpt exceeds maxChars, preserve opening & closing conflict markers when possible
+  const suffix = "\n... (truncated)";
+  const lastMarkerIdx = joined.lastIndexOf(">>>>>>> ");
+  if (lastMarkerIdx >= 0) {
+    const lineEnd = joined.indexOf("\n", lastMarkerIdx);
+    const closingLine = joined.slice(lastMarkerIdx, lineEnd >= 0 ? lineEnd : joined.length);
+    const tail = `\n...\n${closingLine}`;
+    const headBudget = maxChars - tail.length;
+    if (headBudget > 32) {
+      return `${joined.slice(0, headBudget)}${tail}`;
+    }
+  }
+  return `${joined.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+}
+
+/**
  * Reconciles CoW overlays from 1..N workers (plus any concurrent external workspace drift)
  * without touching disk.
  */
@@ -504,6 +578,91 @@ export async function mergeWorkerOverlays(
       diskBuffer = null;
     }
     const diskSha256 = diskBuffer ? sha256Hex(diskBuffer) : null;
+
+    const allDeleted = entries.every((e) => e.deleted === true);
+    const someDeleted = entries.some((e) => e.deleted === true);
+
+    // Case 0a: All workers deleted this file
+    if (allDeleted) {
+      if (diskBuffer === null) {
+        continue;
+      }
+      if (diskSha256 !== first.baseSha256) {
+        const baseText = first.baseBuffer ? decodeBufferToText(first.baseBuffer) : "";
+        const diskText = decodeBufferToText(diskBuffer);
+        const baseLines = baseText.split("\n");
+        const diskLines = diskText.split("\n");
+        const rawPreview =
+          `<<<<<<< workspace(modified)\n${diskText}\n=======\n>>>>>>> ${workers.join("+")}`;
+        conflicts.push({
+          absPath,
+          relPath,
+          kind: "modify_delete",
+          workers,
+          hunks: [
+            {
+              baseStartLine: 1,
+              baseEndLine: Math.max(1, baseLines.length),
+              oursWorker: "workspace(modified)",
+              theirsWorker: workers.join("+"),
+              baseLines,
+              oursLines: diskLines,
+              theirsLines: [],
+            },
+          ],
+          conflictPreview:
+            rawPreview.length > 2000 ? extractConflictExcerpt(rawPreview) : rawPreview,
+        });
+        continue;
+      }
+      mergedFiles.push({
+        absPath,
+        relPath,
+        isNewFile: false,
+        isDeleted: true,
+        baseBuffer: diskBuffer,
+        baseSha256: diskSha256,
+        mergedBuffer: Buffer.alloc(0),
+        mergedSha256: "",
+        formatting: first.formatting,
+        workers,
+        autoMergedMultiWriter: entries.length > 1,
+      });
+      continue;
+    }
+
+    // Case 0b: Mixed delete and modify across multiple workers
+    if (someDeleted) {
+      const deleters = entries.filter((e) => e.deleted === true);
+      const modifiers = entries.filter((e) => !e.deleted);
+      const delLabel = `${deleters.map((e) => e.workerId).join("+")}(deleted)`;
+      const modLabel = modifiers.map((e) => e.workerId).join("+");
+      const baseEntry = entries.find((e) => e.baseBuffer !== null) ?? first;
+      const baseText = baseEntry.baseBuffer ? decodeBufferToText(baseEntry.baseBuffer) : "";
+      const modText = decodeBufferToText(modifiers[0].currentBuffer);
+      const baseLines = baseText.split("\n");
+      const rawPreview = `<<<<<<< ${delLabel}\n=======\n${modText}\n>>>>>>> ${modLabel}`;
+      conflicts.push({
+        absPath,
+        relPath,
+        kind: "modify_delete",
+        workers,
+        hunks: [
+          {
+            baseStartLine: 1,
+            baseEndLine: Math.max(1, baseLines.length),
+            oursWorker: delLabel,
+            theirsWorker: modLabel,
+            baseLines,
+            oursLines: [],
+            theirsLines: modText.split("\n"),
+          },
+        ],
+        conflictPreview:
+          rawPreview.length > 2000 ? extractConflictExcerpt(rawPreview) : rawPreview,
+      });
+      continue;
+    }
 
     // Case 1: New file created by worker(s) (`baseBuffer === null`)
     if (first.baseBuffer === null) {
@@ -558,7 +717,10 @@ export async function mergeWorkerOverlays(
           kind: "add_add",
           workers,
           hunks: allHunks,
-          conflictPreview,
+          conflictPreview:
+            conflictPreview.length > 2000
+              ? extractConflictExcerpt(conflictPreview)
+              : conflictPreview,
         });
         continue;
       }
@@ -584,6 +746,8 @@ export async function mergeWorkerOverlays(
       const theirsText = decodeBufferToText(first.currentBuffer);
       const baseLines = baseText.split("\n");
       const theirsLines = theirsText.split("\n");
+      const rawPreview =
+        `<<<<<<< workspace(deleted)\n=======\n${theirsText}\n>>>>>>> ${workers.join("+")}`;
       conflicts.push({
         absPath,
         relPath,
@@ -601,7 +765,7 @@ export async function mergeWorkerOverlays(
           },
         ],
         conflictPreview:
-          `<<<<<<< workspace(deleted)\n=======\n${theirsText}\n>>>>>>> ${workers.join("+")}`,
+          rawPreview.length > 2000 ? extractConflictExcerpt(rawPreview) : rawPreview,
       });
       continue;
     }
@@ -659,7 +823,7 @@ export async function mergeWorkerOverlays(
         kind: "content",
         workers,
         hunks: fileConflicts,
-        conflictPreview: accText,
+        conflictPreview: accText.length > 2000 ? extractConflictExcerpt(accText) : accText,
       });
       continue;
     }
