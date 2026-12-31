@@ -302,6 +302,7 @@ interface ConfigCacheEntry {
   globalSig: string;
   projectSig: string;
   envSig: string;
+  checkedAt: number;
   config: HarnessConfig;
 }
 
@@ -953,9 +954,21 @@ export function loadHarnessConfig(cwd: string): HarnessConfig {
   return loadHarnessConfigWithSources(cwd).config;
 }
 
-export function loadHarnessConfigCached(cwd: string): HarnessConfig {
+export function loadHarnessConfigCached(cwd: string, maxAgeMs = 0): HarnessConfig {
   const resolvedCwd = path.resolve(cwd);
   const agentDir = getAgentDir();
+  const now = Date.now();
+
+  if (
+    maxAgeMs > 0 &&
+    cachedHarnessEntry &&
+    cachedHarnessEntry.cwd === resolvedCwd &&
+    cachedHarnessEntry.agentDir === agentDir &&
+    now - cachedHarnessEntry.checkedAt <= maxAgeMs
+  ) {
+    return cachedHarnessEntry.config;
+  }
+
   const globalFile = getConfigFilePath(resolvedCwd, "global");
   const projectFile = getConfigFilePath(resolvedCwd, "project");
   const globalSig = getFileStatSig(globalFile);
@@ -970,6 +983,7 @@ export function loadHarnessConfigCached(cwd: string): HarnessConfig {
     cachedHarnessEntry.projectSig === projectSig &&
     cachedHarnessEntry.envSig === envSig
   ) {
+    cachedHarnessEntry.checkedAt = now;
     return cachedHarnessEntry.config;
   }
 
@@ -980,6 +994,7 @@ export function loadHarnessConfigCached(cwd: string): HarnessConfig {
     globalSig,
     projectSig,
     envSig,
+    checkedAt: now,
     config,
   };
   return config;

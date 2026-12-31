@@ -1914,3 +1914,181 @@ describe("DAG deadlock regressions, verify truncation, merge conflicts & guards"
     }
   });
 });
+
+describe("ReDoS guard performance and roleSpec.verify smart routing regressions", () => {
+  it("evaluates long git -c chains and long sed commands in linear time without backtracking", () => {
+    const longGitCmd = `git ${"-c foo=bar ".repeat(80)}status`;
+    const t0 = performance.now();
+    const gitRes = evaluateWorkerShellCommand(longGitCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const gitElapsed = performance.now() - t0;
+    assert.equal(gitRes, undefined);
+    assert.ok(gitElapsed < 20, `expected long git command check < 20ms, got ${gitElapsed.toFixed(2)}ms`);
+
+    const blockedGit = evaluateWorkerShellCommand("git -C repo -c a=b commit -m x", {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    assert.equal(blockedGit?.block, true);
+
+    const longSedCmd = `sed ${"-e s/a/b/ ".repeat(80)}file.txt`;
+    const t1 = performance.now();
+    const sedRes = evaluateWorkerShellCommand(longSedCmd, {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    const sedElapsed = performance.now() - t1;
+    assert.equal(sedRes, undefined);
+    assert.ok(sedElapsed < 20, `expected long sed command check < 20ms, got ${sedElapsed.toFixed(2)}ms`);
+
+    const blockedSed = evaluateWorkerShellCommand("sed -n -i s/a/b/ file.txt", {
+      roleId: "implementer",
+      writable: true,
+      isolation: "overlay",
+      allowGitCommit: false,
+    });
+    assert.equal(blockedSed?.block, true);
+  });
+
+  it("auto-routes roleSpec.verify on wait:true to inproc, keeps wait:false on PTY, and ignores bare {{foo}}", async () => {
+    const cwd = makeTempDir("herdr-role-verify-route-");
+    const agentDir = makeTempDir("herdr-role-verify-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "term-parent-rv";
+
+    const cfgDir = path.join(cwd, ".pi");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cfgDir, "harness.json"),
+      JSON.stringify({
+        roles: {
+          implementer: {
+            verify: ["echo ok"],
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    let inprocCalls = 0;
+    let ptyExecCalls = 0;
+    let dispatchTool:
+      | {
+          name: string;
+          execute: (
+            id: string,
+            params: Record<string, unknown>,
+            signal: AbortSignal | undefined,
+            onUpdate: ((u: { details?: Record<string, unknown> }) => void) | undefined,
+            ctx: Record<string, unknown>,
+          ) => Promise<{ details: Record<string, unknown> }>;
+        }
+      | undefined;
+
+    const fakePi = {
+      on: () => {},
+      registerTool: (t: typeof dispatchTool) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      registerCommand: () => {},
+      registerFlag: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "hc" || cmd === "herdr-app") {
+          ptyExecCalls += 1;
+          return { code: 1, stdout: "", stderr: "PTY_SENTINEL" };
+        }
+        return { code: 0, stdout: args.join(" "), stderr: "" };
+      },
+    };
+
+    herdrOrchestrator(fakePi as never, {
+      inprocSessionFactory: async () => {
+        inprocCalls += 1;
+        return {
+          runTurn: async () => ({
+            report: "inproc ok",
+            reportStatus: "done" as const,
+            deliveredVia: "herdr_report" as const,
+            turns: 1,
+          }),
+          dispose: () => {},
+        };
+      },
+    });
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      model: { provider: "google-vertex", id: "gemini-4-carbon" },
+      ui: {
+        setStatus: () => {},
+        notify: () => {},
+        select: async () => undefined,
+      },
+    };
+
+    try {
+      assert.ok(dispatchTool);
+
+      // 1) implementer with roleSpec.verify and wait:true -> auto-routes to inproc
+      inprocCalls = 0;
+      ptyExecCalls = 0;
+      const syncRes = await dispatchTool!.execute(
+        "rv-sync",
+        { role: "implementer", task: "edit", wait: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(syncRes.details.status, "completed");
+      assert.equal(inprocCalls, 1);
+      assert.equal(ptyExecCalls, 0);
+
+      // 2) implementer with wait:false -> still routes to PTY
+      inprocCalls = 0;
+      ptyExecCalls = 0;
+      await assert.rejects(() =>
+        dispatchTool!.execute(
+          "rv-async",
+          { role: "implementer", task: "edit", wait: false },
+          undefined,
+          undefined,
+          ctx,
+        ),
+      );
+      assert.equal(inprocCalls, 0);
+      assert.ok(ptyExecCalls > 0);
+
+      // 3) scout with bare {{foo}} (no .report) and wait:true -> must NOT trigger inproc
+      inprocCalls = 0;
+      ptyExecCalls = 0;
+      await assert.rejects(() =>
+        dispatchTool!.execute(
+          "rv-bare-template",
+          { role: "scout", task: "search code containing {{foo}}", wait: true },
+          undefined,
+          undefined,
+          ctx,
+        ),
+      );
+      assert.equal(inprocCalls, 0);
+      assert.ok(ptyExecCalls > 0);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+});

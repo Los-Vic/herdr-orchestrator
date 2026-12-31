@@ -1401,7 +1401,7 @@ export default function herdrOrchestrator(
             (Array.isArray(item.dependsOn) && item.dependsOn.length > 0) ||
             (Array.isArray(item.verify) && item.verify.length > 0) ||
             item.isolation === "overlay" ||
-            /\{\{\s*[A-Za-z0-9_-]+(?:\.report)?\s*\}\}/.test(item.task),
+            /\{\{\s*[A-Za-z0-9_-]+\.report\s*\}\}/.test(item.task),
         );
 
       const isBatchMode = hasWorkers || hasNodes;
@@ -1453,10 +1453,21 @@ export default function herdrOrchestrator(
         );
       }
 
+      const hasRoleDefaultVerifyForSync =
+        params.wait !== false &&
+        params.verify === undefined &&
+        params.isolation !== "none" &&
+        rawItems.some((item) => {
+          if (item.verify !== undefined || item.isolation === "none") return false;
+          const roleVerify = config.roles[item.role]?.verify;
+          return Array.isArray(roleVerify) && roleVerify.length > 0;
+        });
+
       const useV2InprocEngine =
         inprocAvailable &&
         !anyExplicitPty &&
         (hasExplicitDagOrVerify ||
+          hasRoleDefaultVerifyForSync ||
           anyExplicitInproc ||
           hasParallelWritableSingletons ||
           !hasHerdrPty);

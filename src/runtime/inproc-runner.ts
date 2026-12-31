@@ -313,7 +313,10 @@ function summarizeToolActivity(toolName: string, args: unknown): string {
 }
 
 function globToRegExp(glob: string): RegExp {
-  const normalized = glob.replace(/\\/g, "/");
+  const normalized = glob
+    .replace(/\\/g, "/")
+    .replace(/\*{3,}/g, "**")
+    .replace(/(?:\*\*\/){2,}/g, "**/");
   let re = "^";
   for (let i = 0; i < normalized.length; i++) {
     const ch = normalized[i];

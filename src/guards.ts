@@ -18,7 +18,7 @@ import {
 
 const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
 const CMD_START = String.raw`(?:^|&&|\|\||[;&|\n]|\$\(|\`)\s*${ENV_PREFIX}(?:(?:command|exec|env)\s+${ENV_PREFIX})*`;
-const GIT_GLOBAL_OPTS = String.raw`(?:-C\s+\S+\s+|-c\s+\S+\s+|--(?:no-pager|git-dir=\S+|work-tree=\S+)\s+)*`;
+const GIT_GLOBAL_OPTS = String.raw`(?:-[cC]\s+\S+\s+|--(?:no-pager|git-dir=\S+|work-tree=\S+)\s+)*`;
 const P4_GLOBAL_OPTS = String.raw`(?:-(?:[cCdHpPsuvx]\s+\S+|G|s|q|z\s*\S+|--field\s+\S+)\s+)*`;
 
 const GIT_MUTATION_RE = new RegExp(
@@ -34,7 +34,7 @@ const P4_PARENT_COLLISION_RE = new RegExp(
   "i",
 );
 const COW_SHELL_TOOL_WRITE_RE = new RegExp(
-  `${CMD_START}(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|chmod|attrib|tee|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Clear-Content|Rename-Item)\\b|${CMD_START}(?:sed|perl)(?:\\.exe)?\\s+(?:[^;&|\\n]*\\s)?(?:--in-place\\b|-[a-zA-Z]*i)|${CMD_START}find\\b[^;&|\\n]*\\s-delete\\b`,
+  `${CMD_START}(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|chmod|attrib|tee|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Clear-Content|Rename-Item)\\b|${CMD_START}(?:sed|perl)(?:\\.exe)?\\s+(?:[^\\s;&|\\n]+\\s+)*(?:--in-place\\b|-[a-zA-Z]*i)|${CMD_START}find\\b[^;&|\\n]*\\s-delete\\b`,
   "i",
 );
 // Match `>` or `>>` file redirections while ignoring `2>&1`, `>&2`, `<<`, `<<<`, arithmetic, and `/dev/null` or `NUL`
@@ -285,7 +285,10 @@ function isInsideDirNormalized(targetAbs: string, dirAbs: string): boolean {
 }
 
 function globToRegExp(pattern: string): RegExp {
-  const normalized = normalizeMatchPath(pattern).replace(/^\.\//, "");
+  const normalized = normalizeMatchPath(pattern)
+    .replace(/^\.\//, "")
+    .replace(/\*{3,}/g, "**")
+    .replace(/(?:\*\*\/){2,}/g, "**/");
   let regex = "^";
   for (let i = 0; i < normalized.length; i++) {
     const ch = normalized[i];
@@ -695,7 +698,7 @@ export function registerOrchestratorGuards(
   pi.on("tool_call", async (event, ctx) => {
     let config: HarnessConfig;
     try {
-      config = loadHarnessConfigCached(ctx.cwd);
+      config = loadHarnessConfigCached(ctx.cwd, 250);
     } catch (err) {
       if (
         event.toolName === "write" ||

@@ -98,7 +98,9 @@ const {
   listChildTerminals,
   readTerminalOutput,
   reapFinishedWorkers,
+  setLayoutRetryDelayForTesting,
 } = await import("../src/herdr-cli.ts");
+setLayoutRetryDelayForTesting(1);
 const { default: herdrOrchestrator, buildDispatchPayload, sanitizeTaskTitle } = await import("../src/index.ts");
 const {
   cleanupWorkerReportSlot,
@@ -3249,6 +3251,19 @@ describe("registerOrchestratorGuards and config caching (v0.5.0)", () => {
       const c3 = loadHarnessConfigCached(cwd);
       assert.notEqual(c1, c3);
       assert.equal(c3.layout.maxStackPanes, 5);
+
+      // TTL fast-path returns the exact cached reference and writeRawHarnessFile invalidates immediately
+      const c4 = loadHarnessConfigCached(cwd, 250);
+      const c5 = loadHarnessConfigCached(cwd, 250);
+      assert.equal(c4, c3);
+      assert.equal(c5, c3);
+
+      writeRawHarnessFile(getConfigFilePath(cwd, "global"), {
+        layout: { maxStackPanes: 7 },
+      });
+      const c6 = loadHarnessConfigCached(cwd, 250);
+      assert.notEqual(c6, c5);
+      assert.equal(c6.layout.maxStackPanes, 7);
     } finally {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

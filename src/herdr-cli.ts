@@ -299,6 +299,12 @@ function runWithLayoutLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+let layoutRetryDelayOverrideMs: number | null = null;
+
+export function setLayoutRetryDelayForTesting(ms: number | null): void {
+  layoutRetryDelayOverrideMs = ms;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -310,6 +316,7 @@ async function keepTerminalWithRetry(
   maxAttempts = 8,
   delayMs = 200,
 ): Promise<boolean> {
+  const effectiveDelay = layoutRetryDelayOverrideMs ?? delayMs;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const res = await pi.exec(
       "herdr-app",
@@ -318,7 +325,7 @@ async function keepTerminalWithRetry(
     );
     if (res.code === 0) return true;
     if (attempt < maxAttempts) {
-      await sleep(delayMs);
+      await sleep(effectiveDelay);
     }
   }
   return false;
@@ -331,11 +338,12 @@ export async function waitForTerminalPane(
   maxAttempts = 8,
   delayMs = 100,
 ): Promise<boolean> {
+  const effectiveDelay = layoutRetryDelayOverrideMs ?? delayMs;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const ctx = await getTabPaneContext(pi, parentAddress);
     if (ctx?.allPaneByTerminal.has(childAddress)) return true;
     if (attempt < maxAttempts) {
-      await sleep(delayMs);
+      await sleep(effectiveDelay);
     }
   }
   return false;
