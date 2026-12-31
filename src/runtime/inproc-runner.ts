@@ -20,11 +20,22 @@ import { SUBAGENT_REPORT_TOOL_NAME, type WorkerReportStatus } from "../report.ts
 const ALL_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 type BuiltinToolName = (typeof ALL_BUILTIN_TOOL_NAMES)[number];
 
+export interface InprocUsageSnapshot {
+  cost: number;
+  contextPercent: number | null;
+  contextTokens: number | null;
+  contextWindow: number | null;
+  outputTokens?: number;
+  tokPerSec?: number | null;
+}
+
 export interface InprocWorkerProgress {
   workerId: string;
   role: string;
   turn: number;
   activity: string;
+  usage?: InprocUsageSnapshot;
+  modifiedFilesCount?: number;
 }
 
 export interface InprocTurnResult {
@@ -32,6 +43,7 @@ export interface InprocTurnResult {
   reportStatus: WorkerReportStatus;
   deliveredVia: "herdr_report" | "assistant_text";
   turns: number;
+  usage?: InprocUsageSnapshot;
 }
 
 export interface InprocSessionHandle {
@@ -451,20 +463,79 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
   });
 
   let lastProgressAt = 0;
+  let lastTurnStartAt = 0;
+  let prevOutputTokens = 0;
+  let lastTokPerSec: number | null = null;
+  let latestActivity = "thinking";
+
+  const snapshotUsage = (): InprocUsageSnapshot | undefined => {
+    try {
+      const stats = typeof session.getSessionStats === "function" ? session.getSessionStats() : null;
+      const ctxUsage = typeof session.getContextUsage === "function" ? session.getContextUsage() : null;
+      if (!stats && !ctxUsage) return undefined;
+      const outTok = typeof stats?.tokens?.output === "number" ? stats.tokens.output : 0;
+      const cost = typeof stats?.cost === "number" && Number.isFinite(stats.cost) ? stats.cost : 0;
+      const contextPercent =
+        typeof ctxUsage?.percent === "number" && Number.isFinite(ctxUsage.percent)
+          ? ctxUsage.percent
+          : null;
+      const contextTokens =
+        typeof ctxUsage?.tokens === "number" && Number.isFinite(ctxUsage.tokens)
+          ? ctxUsage.tokens
+          : null;
+      const contextWindow =
+        typeof ctxUsage?.contextWindow === "number" && Number.isFinite(ctxUsage.contextWindow)
+          ? ctxUsage.contextWindow
+          : null;
+      return {
+        cost,
+        contextPercent,
+        contextTokens,
+        contextWindow,
+        outputTokens: outTok,
+        tokPerSec: lastTokPerSec,
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const emitProgress = (activity: string, force = false) => {
+    latestActivity = activity;
+    if (!onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastProgressAt < 120) return;
+    lastProgressAt = now;
+    onProgress({
+      workerId,
+      role: roleId,
+      turn: Math.max(1, totalTurns),
+      activity,
+      usage: snapshotUsage(),
+      ...(overlay ? { modifiedFilesCount: overlay.size } : {}),
+    });
+  };
+
   const unsubscribe = session.subscribe((event: any) => {
     if (event.type === "turn_start") {
       totalTurns += 1;
+      lastTurnStartAt = Date.now();
+      emitProgress("thinking", true);
     } else if (event.type === "tool_execution_start") {
-      const now = Date.now();
-      if (onProgress && (now - lastProgressAt >= 120 || event.toolName === SUBAGENT_REPORT_TOOL_NAME)) {
-        lastProgressAt = now;
-        onProgress({
-          workerId,
-          role: roleId,
-          turn: Math.max(1, totalTurns),
-          activity: summarizeToolActivity(event.toolName, event.args),
-        });
+      emitProgress(
+        summarizeToolActivity(event.toolName, event.args),
+        event.toolName === SUBAGENT_REPORT_TOOL_NAME,
+      );
+    } else if (event.type === "message_end" || event.type === "turn_end") {
+      const stats = typeof session.getSessionStats === "function" ? session.getSessionStats() : null;
+      const outTok = typeof stats?.tokens?.output === "number" ? stats.tokens.output : prevOutputTokens;
+      const deltaOut = Math.max(0, outTok - prevOutputTokens);
+      const elapsedSec = lastTurnStartAt > 0 ? (Date.now() - lastTurnStartAt) / 1000 : 0;
+      if (deltaOut >= 8 && elapsedSec >= 0.25) {
+        lastTokPerSec = Math.round((deltaOut / elapsedSec) * 10) / 10;
       }
+      prevOutputTokens = outTok;
+      emitProgress(event.type === "turn_end" ? "thinking" : latestActivity, event.type === "turn_end");
     }
   });
 
@@ -495,6 +566,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
         throw new Error("aborted");
       }
 
+      const finalUsage = snapshotUsage();
       const reportSnapshot = capturedReport as {
         summary: string;
         status: WorkerReportStatus;
@@ -505,6 +577,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
           reportStatus: reportSnapshot.status,
           deliveredVia: "herdr_report",
           turns: Math.max(1, totalTurns),
+          ...(finalUsage ? { usage: finalUsage } : {}),
         };
       }
 
@@ -514,6 +587,7 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
         reportStatus: "done",
         deliveredVia: "assistant_text",
         turns: Math.max(1, totalTurns),
+        ...(finalUsage ? { usage: finalUsage } : {}),
       };
     },
     dispose() {

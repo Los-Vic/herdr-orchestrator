@@ -26,6 +26,7 @@ import type { WorkerReportStatus } from "../report.ts";
 import {
   type InprocSessionFactory,
   type InprocSessionHandle,
+  type InprocUsageSnapshot,
   createNativePiInprocSession,
 } from "../runtime/inproc-runner.ts";
 import { createPiVcsExec } from "../vcs/detector.ts";
@@ -103,6 +104,7 @@ interface ExecutedV2NodeData {
   tierFallbackWarning?: string;
   overlay?: CowOverlay;
   modifiedFiles?: string[];
+  usage?: InprocUsageSnapshot;
   warmSession?: InprocSessionHandle;
 }
 
@@ -325,13 +327,24 @@ export async function executeV2Dispatch(
   const liveActivityById = new Map<string, string>();
   const nodeLiveTel = new Map<
     string,
-    { turn: number; activity: string; startedAt: number | null; finishedAt: number | null }
+    {
+      turn: number;
+      activity: string;
+      startedAt: number | null;
+      finishedAt: number | null;
+      usage?: InprocUsageSnapshot;
+      modifiedFilesCount?: number;
+    }
   >();
   let latestSnapshot: ReadonlyArray<{ id: string; role: string; state: string }> = dagNodes.map(
     (n) => ({ id: n.id, role: n.role, state: "pending" }),
   );
+  let lastExtraPhaseText: string | undefined;
 
   const emitProgressUpdate = (extraPhaseText?: string) => {
+    if (extraPhaseText !== undefined) {
+      lastExtraPhaseText = extraPhaseText;
+    }
     if (!opts.onUpdate) return;
     const completedCount = latestSnapshot.filter((s) => s.state === "completed").length;
     const parts = latestSnapshot.map((s) => {
@@ -349,8 +362,9 @@ export async function executeV2Dispatch(
       return act ? `${icon} ${s.id}(${act})` : `${icon} ${s.id}`;
     });
 
-    const text = extraPhaseText
-      ? `${extraPhaseText} [${parts.join(" | ")}]`
+    const phaseNote = extraPhaseText ?? lastExtraPhaseText;
+    const text = phaseNote
+      ? `${phaseNote} [${parts.join(" | ")}]`
       : `In-proc DAG (${completedCount}/${dagNodes.length}): ${parts.join(" | ")}`;
 
     opts.onUpdate({
@@ -359,6 +373,7 @@ export async function executeV2Dispatch(
         phase: "inproc-dag",
         completed: completedCount,
         total: dagNodes.length,
+        ...(phaseNote ? { verifyStatus: phaseNote } : {}),
         terminals: dagNodes.map((n) => {
           const state = latestSnapshot.find((s) => s.id === n.id)?.state ?? "pending";
           const live = nodeLiveTel.get(n.id);
@@ -370,11 +385,16 @@ export async function executeV2Dispatch(
             runtime: "inproc",
             isolation: n.meta.isolation,
             status: state,
+            ...(n.dependsOn && n.dependsOn.length > 0 ? { dependsOn: [...n.dependsOn] } : {}),
             ...(n.meta.title ? { title: n.meta.title } : {}),
             ...(live && live.turn > 0 ? { turn: live.turn } : {}),
             ...(state === "running" && live?.activity ? { activity: live.activity } : {}),
             ...(live?.startedAt ? { startedAt: live.startedAt } : {}),
             ...(live?.finishedAt ? { finishedAt: live.finishedAt } : {}),
+            ...(live?.usage ? { usage: live.usage } : {}),
+            ...(typeof live?.modifiedFilesCount === "number" && live.modifiedFilesCount > 0
+              ? { modifiedFilesCount: live.modifiedFilesCount }
+              : {}),
           };
         }),
       },
@@ -422,6 +442,10 @@ export async function executeV2Dispatch(
             if (cur) {
               cur.turn = prog.turn;
               cur.activity = prog.activity;
+              if (prog.usage) cur.usage = prog.usage;
+              if (typeof prog.modifiedFilesCount === "number") {
+                cur.modifiedFilesCount = prog.modifiedFilesCount;
+              }
             }
             liveActivityById.set(node.id, `t${prog.turn}:${prog.activity}`);
             emitProgressUpdate();
@@ -450,7 +474,11 @@ export async function executeV2Dispatch(
           }
 
           const curDone = nodeLiveTel.get(node.id);
-          if (curDone && !curDone.finishedAt) curDone.finishedAt = Date.now();
+          if (curDone) {
+            if (!curDone.finishedAt) curDone.finishedAt = Date.now();
+            if (turnRes.usage) curDone.usage = turnRes.usage;
+            if (modifiedInOverlay.length > 0) curDone.modifiedFilesCount = modifiedInOverlay.length;
+          }
 
           return {
             status: nodeStatus,
@@ -470,6 +498,7 @@ export async function executeV2Dispatch(
               tierFallbackWarning: meta.tierFallbackWarning,
               overlay,
               modifiedFiles: modifiedInOverlay,
+              ...(turnRes.usage ? { usage: turnRes.usage } : {}),
               ...(keepWarm ? { warmSession: handle } : {}),
             },
           };
@@ -780,6 +809,7 @@ export async function executeV2Dispatch(
       const nodeDurationMs =
         live?.startedAt && live?.finishedAt ? Math.max(0, live.finishedAt - live.startedAt) : undefined;
 
+      const finalUsage = data?.usage ?? live?.usage;
       return {
         id: node.id,
         status: mappedStatus,
@@ -793,6 +823,7 @@ export async function executeV2Dispatch(
         model: node.meta.expectedModel,
         layout: node.usesOverlay ? "inproc:overlay" : "inproc",
         taskFile: null,
+        ...(node.dependsOn && node.dependsOn.length > 0 ? { dependsOn: [...node.dependsOn] } : {}),
         ...(node.meta.title ? { title: node.meta.title } : {}),
         ...(node.meta.tierFallbackWarning
           ? { tierFallbackWarning: node.meta.tierFallbackWarning }
@@ -804,6 +835,7 @@ export async function executeV2Dispatch(
         ...(data?.modifiedFiles && data.modifiedFiles.length > 0
           ? { modifiedFiles: data.modifiedFiles }
           : {}),
+        ...(finalUsage ? { usage: finalUsage } : {}),
         ...(outcome.report !== undefined ? { report: outcome.report } : {}),
         ...(reportStatus !== undefined ? { reportStatus } : {}),
         ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {}),
