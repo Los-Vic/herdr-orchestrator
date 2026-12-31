@@ -80,7 +80,14 @@ const {
   saveTierToConfig,
   writeRawHarnessFile,
 } = await import("../src/config.ts");
-const { registerOrchestratorGuards, stripShellDataPayloads } = await import("../src/guards.ts");
+const {
+  evaluateOrchestratorDelegationState,
+  evaluateParentDelegationGuard,
+  matchesOrchestratorIntent,
+  registerOrchestratorGuards,
+  resolveActiveTierId,
+  stripShellDataPayloads,
+} = await import("../src/guards.ts");
 const {
   adoptTerminalWithLabels,
   attachSplitLayout,
@@ -4605,6 +4612,549 @@ describe("cross-session per-parent terminal ownership isolation", () => {
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
       if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
       else process.env.HC_TERMINAL_ID = prevHcId;
+    }
+  });
+});
+
+describe("orchestrator delegation lock (intent + tier)", () => {
+  it("loads default orchestrator config and merges layered overrides", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-orch-agent-");
+    const cwd = makeTempDir("herdr-orch-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    invalidateHarnessConfigCache();
+
+    try {
+      const defaults = loadHarnessConfig(cwd);
+      assert.equal(defaults.orchestrator?.policy, "tier");
+      assert.deepEqual(defaults.orchestrator?.delegateTiers, ["plan", "deep"]);
+      assert.deepEqual(defaults.orchestrator?.intentKeywords, [
+        "编排",
+        "派发",
+        "分发",
+        "并行实现",
+        "orchestrate",
+        "delegate",
+        "dispatch",
+      ]);
+      assert.deepEqual(defaults.orchestrator?.allowPaths, []);
+      assert.equal(defaults.orchestrator?.blockShellWrites, true);
+
+      writeRawHarnessFile(getConfigFilePath(cwd, "global"), {
+        orchestrator: {
+          policy: "intent",
+          delegateTiers: ["DEEP", "arch", "deep"],
+          allowPaths: ["docs/**", "notes/scratch.md"],
+          blockShellWrites: false,
+        },
+      });
+      const globalCfg = loadHarnessConfig(cwd);
+      assert.equal(globalCfg.orchestrator?.policy, "intent");
+      assert.deepEqual(globalCfg.orchestrator?.delegateTiers, ["deep", "arch"]);
+      assert.deepEqual(globalCfg.orchestrator?.allowPaths, ["docs/**", "notes/scratch.md"]);
+      assert.equal(globalCfg.orchestrator?.blockShellWrites, false);
+
+      writeRawHarnessFile(getConfigFilePath(cwd, "project"), {
+        orchestrator: {
+          policy: "invalid-value" as never,
+          intentKeywords: ["委托", "delegate", " "],
+          blockShellWrites: true,
+        },
+      });
+      const merged = loadHarnessConfig(cwd);
+      // Invalid policy does not overwrite previous valid policy
+      assert.equal(merged.orchestrator?.policy, "intent");
+      assert.deepEqual(merged.orchestrator?.intentKeywords, ["委托", "delegate"]);
+      assert.deepEqual(merged.orchestrator?.allowPaths, ["docs/**", "notes/scratch.md"]);
+      assert.equal(merged.orchestrator?.blockShellWrites, true);
+
+      // Null resets individual fields back to defaults
+      writeRawHarnessFile(getConfigFilePath(cwd, "project"), {
+        orchestrator: {
+          policy: null,
+          delegateTiers: null,
+          intentKeywords: null,
+          allowPaths: null,
+          blockShellWrites: null,
+        },
+      });
+      const resetCfg = loadHarnessConfig(cwd);
+      assert.equal(resetCfg.orchestrator?.policy, "tier");
+      assert.deepEqual(resetCfg.orchestrator?.delegateTiers, ["plan", "deep"]);
+      assert.deepEqual(resetCfg.orchestrator?.allowPaths, []);
+      assert.equal(resetCfg.orchestrator?.blockShellWrites, true);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("matchesOrchestratorIntent matches Chinese and case-insensitive ASCII keywords", () => {
+    const keywords = ["编排", "派发", "orchestrate", "delegate", "dispatch", "  "];
+    assert.equal(matchesOrchestratorIntent("请帮我编排这个需求", keywords), "编排");
+    assert.equal(matchesOrchestratorIntent("把测试任务派发给 subagent", keywords), "派发");
+    assert.equal(matchesOrchestratorIntent("Please ORCHESTRATE this refactor", keywords), "orchestrate");
+    assert.equal(matchesOrchestratorIntent("Can you Delegate this task?", keywords), "delegate");
+    assert.equal(matchesOrchestratorIntent("dispatch implementer now", keywords), "dispatch");
+    assert.equal(matchesOrchestratorIntent("帮我解释一下这个函数", keywords), null);
+    assert.equal(matchesOrchestratorIntent("", keywords), null);
+    assert.equal(matchesOrchestratorIntent("dispatch", []), null);
+  });
+
+  it("resolveActiveTierId resolves by model, disambiguates shared models with override, and detects manual model switch", () => {
+    const config = {
+      commands: {},
+      layout: {
+        maxStackPanes: 3,
+        taskFileThreshold: 2500,
+        taskFileLineThreshold: 40,
+        defaultWaitTimeout: 600,
+        autoCloseOnDone: true,
+      },
+      tiers: {
+        deep: { provider: "gv", model: "carbon", thinking: "high" as const },
+        plan: { provider: "gv", model: "neon", thinking: "high" as const },
+        fast: { provider: "gv", model: "helium", thinking: "high" as const },
+        lite: { provider: "gv", model: "helium", thinking: "medium" as const },
+      },
+      roles: {},
+    };
+
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "neon" }, null), "plan");
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "carbon" }, null), "deep");
+    // Shared model disambiguated by tierOverride
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "helium" }, "lite"), "lite");
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "helium" }, "fast"), "fast");
+    // Stale override ignored when model was manually changed to another tier
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "neon" }, "fast"), "plan");
+    // No model provided -> falls back to override
+    assert.equal(resolveActiveTierId(config, null, "deep"), "deep");
+    // Unknown model with no override -> null
+    assert.equal(resolveActiveTierId(config, { provider: "gv", id: "unknown" }, null), null);
+  });
+
+  it("evaluateOrchestratorDelegationState handles off, intent, tier, and strict policies", () => {
+    const config = loadHarnessConfig(makeTempDir("herdr-eval-cwd-"));
+
+    // off
+    assert.deepEqual(
+      evaluateOrchestratorDelegationState({
+        config: { ...config, orchestrator: { ...config.orchestrator!, policy: "off" } },
+        activeTierId: "plan",
+        prompt: "编排派发",
+      }),
+      { locked: false, policy: "off", trigger: null, activeTierId: "plan", matchedKeyword: null },
+    );
+
+    // intent
+    const intentCfg = { ...config, orchestrator: { ...config.orchestrator!, policy: "intent" as const } };
+    const intentOff = evaluateOrchestratorDelegationState({
+      config: intentCfg,
+      activeTierId: "plan",
+      prompt: "修复排序 bug",
+    });
+    assert.equal(intentOff.locked, false);
+    assert.equal(intentOff.trigger, null);
+
+    const intentOn = evaluateOrchestratorDelegationState({
+      config: intentCfg,
+      activeTierId: "fast",
+      prompt: "请派发任务",
+    });
+    assert.equal(intentOn.locked, true);
+    assert.equal(intentOn.trigger, "intent");
+    assert.equal(intentOn.matchedKeyword, "派发");
+
+    // tier (default): locked on delegateTiers OR intentKeywords
+    const tierOnly = evaluateOrchestratorDelegationState({
+      config,
+      activeTierId: "plan",
+      prompt: "修复排序 bug",
+    });
+    assert.equal(tierOnly.locked, true);
+    assert.equal(tierOnly.trigger, "tier");
+    assert.equal(tierOnly.activeTierId, "plan");
+    assert.equal(tierOnly.matchedKeyword, null);
+
+    const tierByIntent = evaluateOrchestratorDelegationState({
+      config,
+      activeTierId: "fast",
+      prompt: "帮我并行实现这两个模块",
+    });
+    assert.equal(tierByIntent.locked, true);
+    assert.equal(tierByIntent.trigger, "intent");
+    assert.equal(tierByIntent.matchedKeyword, "并行实现");
+
+    const tierBoth = evaluateOrchestratorDelegationState({
+      config,
+      activeTierId: "deep",
+      prompt: "请 orchestrate 这个改造",
+    });
+    assert.equal(tierBoth.locked, true);
+    assert.equal(tierBoth.trigger, "tier");
+    assert.equal(tierBoth.matchedKeyword, "orchestrate");
+    assert.deepEqual(tierBoth.triggers, ["tier", "intent"]);
+
+    const tierUnlocked = evaluateOrchestratorDelegationState({
+      config,
+      activeTierId: "fast",
+      prompt: "修复一个拼写错误",
+    });
+    assert.equal(tierUnlocked.locked, false);
+    assert.equal(tierUnlocked.trigger, null);
+
+    // strict + policyOverride
+    const strictState = evaluateOrchestratorDelegationState({
+      config,
+      policyOverride: "strict",
+      activeTierId: "fast",
+      prompt: "hi",
+    });
+    assert.equal(strictState.locked, true);
+    assert.equal(strictState.policy, "strict");
+    assert.equal(strictState.trigger, "strict");
+  });
+
+  it("evaluateParentDelegationGuard blocks writes/shell-writes while exempting task dirs, allowPaths, git, tests, and hc", () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = makeTempDir("herdr-delguard-agent-");
+    const cwd = makeTempDir("herdr-delguard-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    invalidateHarnessConfigCache();
+
+    try {
+      writeRawHarnessFile(getConfigFilePath(cwd, "project"), {
+        layout: { taskDir: ".custom-tasks" },
+        orchestrator: {
+          policy: "tier",
+          allowPaths: ["docs/**", "scratch/notes.md"],
+          blockShellWrites: true,
+        },
+      });
+      const config = loadHarnessConfig(cwd);
+      const lockedState = evaluateOrchestratorDelegationState({
+        config,
+        activeTierId: "plan",
+        prompt: "implement feature",
+      });
+      assert.equal(lockedState.locked, true);
+
+      // Blocked write/edit to source files
+      const blockEdit = evaluateParentDelegationGuard({
+        cwd,
+        config,
+        delegationState: lockedState,
+        toolName: "edit",
+        input: { path: "src/app.ts" },
+      });
+      assert.equal(blockEdit?.block, true);
+      assert.match(String(blockEdit?.reason), /herdr_dispatch/);
+      assert.match(String(blockEdit?.reason), /\/delegate off/);
+      assert.match(String(blockEdit?.reason), /plan/);
+
+      const blockWrite = evaluateParentDelegationGuard({
+        cwd,
+        config,
+        delegationState: lockedState,
+        toolName: "write",
+        input: { path: "src/new.ts" },
+      });
+      assert.equal(blockWrite?.block, true);
+
+      // Exempt global herdr-tasks, custom taskDir, and allowPaths
+      assert.equal(
+        evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "write",
+          input: { path: path.join(agentDir, "herdr-tasks", "proj", "task.md") },
+        }),
+        undefined,
+      );
+      assert.equal(
+        evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "write",
+          input: { path: ".custom-tasks/spec.md" },
+        }),
+        undefined,
+      );
+      assert.equal(
+        evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "edit",
+          input: { path: "docs/design/arch.md" },
+        }),
+        undefined,
+      );
+      assert.equal(
+        evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "edit",
+          input: { path: "scratch/notes.md" },
+        }),
+        undefined,
+      );
+
+      // Shell write commands blocked
+      for (const cmd of [
+        "echo hello > src/a.ts",
+        "rm -f src/a.ts",
+        "sed -i 's/a/b/' src/a.ts",
+        "hc file write src/a.ts",
+        "cp a.ts b.ts",
+      ]) {
+        const res = evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "bash",
+          input: { command: cmd },
+        });
+        assert.equal(res?.block, true, `expected shell command to be blocked: ${cmd}`);
+      }
+
+      // Read-only, tests, git, and hc commands ALWAYS allowed
+      for (const cmd of [
+        "ls -la && rg foo src/",
+        "node --test",
+        "npm test",
+        "node --test test/orchestrator.test.ts 2>&1",
+        "git status",
+        "git diff --stat",
+        'git add -A && git commit -m "feat: a -> b"',
+        "git push",
+        "hc wait --children any --timeout 600",
+        "hc list --json",
+        "echo ok > /dev/null",
+      ]) {
+        const res = evaluateParentDelegationGuard({
+          cwd,
+          config,
+          delegationState: lockedState,
+          toolName: "bash",
+          input: { command: cmd },
+        });
+        assert.equal(res, undefined, `expected shell command to be allowed: ${cmd}`);
+      }
+
+      // blockShellWrites: false allows shell writes
+      const allowShellCfg = {
+        ...config,
+        orchestrator: { ...config.orchestrator!, blockShellWrites: false },
+      };
+      assert.equal(
+        evaluateParentDelegationGuard({
+          cwd,
+          config: allowShellCfg,
+          delegationState: lockedState,
+          toolName: "bash",
+          input: { command: "touch tmp.txt" },
+        }),
+        undefined,
+      );
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("enforces delegation lock in parent session with zero children and no HC_TERMINAL_ID, but never blocks sub-agents", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const agentDir = makeTempDir("herdr-lock-agent-");
+    const cwd = makeTempDir("herdr-lock-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.HC_TERMINAL_ID;
+    invalidateHarnessConfigCache();
+
+    try {
+      const lockedState = {
+        locked: true,
+        policy: "tier" as const,
+        trigger: "tier" as const,
+        activeTierId: "plan",
+        matchedKeyword: null,
+        triggers: ["tier" as const],
+      };
+
+      // Parent session with zero children and NO HC_TERMINAL_ID is STILL blocked
+      let parentHandler: ((event: any, ctx: any) => Promise<any>) | undefined;
+      const parentPi: any = {
+        on: (ev: string, fn: any) => {
+          if (ev === "tool_call") parentHandler = fn;
+        },
+        exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+      };
+      registerOrchestratorGuards(parentPi, null, {
+        hasMaybeActiveChildren: () => false,
+        getDelegationState: () => lockedState,
+      });
+
+      const parentBlock = await parentHandler!(
+        { toolName: "edit", input: { path: "src/index.ts" } },
+        { cwd },
+      );
+      assert.equal(parentBlock?.block, true);
+
+      // Sub-agent implementer (writable: true) is NEVER blocked by delegation lock
+      let subHandler: ((event: any, ctx: any) => Promise<any>) | undefined;
+      const subPi: any = {
+        on: (ev: string, fn: any) => {
+          if (ev === "tool_call") subHandler = fn;
+        },
+        exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+      };
+      registerOrchestratorGuards(subPi, "implementer", {
+        getDelegationState: () => lockedState,
+      });
+
+      const subAllow = await subHandler!(
+        { toolName: "edit", input: { path: "src/index.ts" } },
+        { cwd },
+      );
+      assert.equal(subAllow, undefined);
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
+    }
+  });
+
+  it("integrates before_agent_start, agent_end, /delegate, and footer status in herdrOrchestrator", async () => {
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevHcId = process.env.HC_TERMINAL_ID;
+    const prevCwd = process.cwd();
+    const agentDir = makeTempDir("herdr-e2e-del-agent-");
+    const cwd = makeTempDir("herdr-e2e-del-cwd-");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.HC_TERMINAL_ID;
+    invalidateHarnessConfigCache();
+
+    writeRawHarnessFile(path.join(agentDir, "harness.json"), {
+      tiers: {
+        plan: { provider: "mock", model: "m-plan", thinking: "high" },
+        fast: { provider: "mock", model: "m-fast", thinking: "medium" },
+      },
+      orchestrator: {
+        policy: "tier",
+        delegateTiers: ["plan", "deep"],
+        intentKeywords: ["编排", "dispatch"],
+        allowPaths: ["notes/**"],
+        blockShellWrites: true,
+      },
+    });
+
+    const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<any> | any>>();
+    const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<any> | any }>();
+    const notifications: string[] = [];
+    const statuses: Array<string | undefined> = [];
+    let activeModel = { provider: "mock", id: "m-fast" };
+
+    const pi: any = {
+      registerFlag: () => {},
+      registerTool: () => {},
+      registerCommand: (name: string, spec: any) => {
+        commands.set(name, spec);
+      },
+      on: (event: string, fn: any) => {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+      setModel: async (m: any) => {
+        activeModel = m;
+        return true;
+      },
+      setThinkingLevel: () => {},
+    };
+
+    const makeCtx = () => ({
+      cwd,
+      hasUI: true,
+      model: activeModel,
+      modelRegistry: {
+        find: (provider: string, id: string) => ({ provider, id }),
+      },
+      ui: {
+        notify: (msg: string) => notifications.push(msg),
+        setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      },
+    });
+
+    try {
+      process.chdir(cwd);
+      herdrOrchestrator(pi, { deferredReapDelaysMs: [] });
+
+      const beforeStart = handlers.get("before_agent_start")![0];
+      const agentEnd = handlers.get("agent_end")![0];
+      const toolCall = handlers.get("tool_call")![0];
+
+      // 1. fast tier + normal prompt -> unlocked
+      const res1 = await beforeStart(
+        { type: "before_agent_start", messageType: "user", prompt: "修复拼写", systemPrompt: "BASE" },
+        makeCtx(),
+      );
+      assert.equal(res1, undefined);
+      assert.equal(await toolCall({ toolName: "edit", input: { path: "src/a.ts" } }, makeCtx()), undefined);
+
+      // 2. fast tier + intent keyword -> locked for turn, cleared on agent_end
+      const res2 = await beforeStart(
+        { type: "before_agent_start", messageType: "user", prompt: "请编排实现", systemPrompt: "BASE" },
+        makeCtx(),
+      );
+      assert.match(String(res2?.systemPrompt), /<orchestrator_delegation/);
+      assert.equal(statuses.at(-1), "lock:intent");
+      assert.equal((await toolCall({ toolName: "edit", input: { path: "src/a.ts" } }, makeCtx()))?.block, true);
+
+      await agentEnd({ type: "agent_end", messages: [] }, makeCtx());
+      assert.equal(statuses.at(-1), undefined);
+      assert.equal(await toolCall({ toolName: "edit", input: { path: "src/a.ts" } }, makeCtx()), undefined);
+
+      // 3. Switch via /plan -> locked by tier, persists across agent_end
+      await commands.get("plan")!.handler("", makeCtx());
+      assert.equal(statuses.at(-1), "lock:plan");
+      assert.equal((await toolCall({ toolName: "edit", input: { path: "src/a.ts" } }, makeCtx()))?.block, true);
+
+      const res3 = await beforeStart(
+        { type: "before_agent_start", messageType: "user", prompt: "修复 bug", systemPrompt: "BASE" },
+        makeCtx(),
+      );
+      assert.match(String(res3?.systemPrompt), /tier=plan/);
+
+      // 4. /delegate off overrides session policy and unlocks immediately
+      await commands.get("delegate")!.handler("off", makeCtx());
+      assert.equal(statuses.at(-1), undefined);
+      assert.equal(await toolCall({ toolName: "edit", input: { path: "src/a.ts" } }, makeCtx()), undefined);
+
+      // 5. /delegate status reports overridden policy
+      await commands.get("delegate")!.handler("status", makeCtx());
+      assert.match(notifications.at(-1) ?? "", /off/);
+
+      // 6. /delegate strict locks even on fast tier
+      await commands.get("exec")!.handler("", makeCtx());
+      await commands.get("delegate")!.handler("strict", makeCtx());
+      assert.equal(statuses.at(-1), "lock:strict");
+      assert.equal((await toolCall({ toolName: "write", input: { path: "src/b.ts" } }, makeCtx()))?.block, true);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      if (prevHcId === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHcId;
+      invalidateHarnessConfigCache();
     }
   });
 });

@@ -9,6 +9,7 @@ export type WorkerRuntimeMode = "auto" | "inproc" | "pty";
 export type IsolationMode = "none" | "overlay";
 export type VcsMode = "auto" | "perforce" | "git" | "none";
 export type PerforceChangelistPolicy = "isolated" | "default" | "offline";
+export type OrchestratorPolicy = "off" | "intent" | "tier" | "strict";
 
 export const VALID_THINKING: ReadonlySet<string> = new Set<ThinkingLevel>([
   "off",
@@ -36,6 +37,44 @@ export const VALID_P4_CL_POLICY: ReadonlySet<string> = new Set<PerforceChangelis
   "default",
   "offline",
 ]);
+export const VALID_ORCHESTRATOR_POLICY: ReadonlySet<string> = new Set<OrchestratorPolicy>([
+  "off",
+  "intent",
+  "tier",
+  "strict",
+]);
+
+export const DEFAULT_ORCHESTRATOR_DELEGATE_TIERS: readonly string[] = Object.freeze([
+  "plan",
+  "deep",
+]);
+export const DEFAULT_ORCHESTRATOR_INTENT_KEYWORDS: readonly string[] = Object.freeze([
+  "编排",
+  "派发",
+  "分发",
+  "并行实现",
+  "orchestrate",
+  "delegate",
+  "dispatch",
+]);
+
+export interface OrchestratorConfig {
+  policy: OrchestratorPolicy;
+  delegateTiers: string[];
+  intentKeywords: string[];
+  allowPaths: string[];
+  blockShellWrites: boolean;
+}
+
+export function createDefaultOrchestratorConfig(): OrchestratorConfig {
+  return {
+    policy: "tier",
+    delegateTiers: [...DEFAULT_ORCHESTRATOR_DELEGATE_TIERS],
+    intentKeywords: [...DEFAULT_ORCHESTRATOR_INTENT_KEYWORDS],
+    allowPaths: [],
+    blockShellWrites: true,
+  };
+}
 
 export interface PerforceVcsConfig {
   changelistPolicy: PerforceChangelistPolicy;
@@ -196,6 +235,7 @@ export interface HarnessConfig {
   tiers: Record<string, TierSpec>;
   roles: Record<string, RoleSpec>;
   vcs?: VcsConfig;
+  orchestrator?: OrchestratorConfig;
   inprocExtensions?: string[];
 }
 
@@ -231,6 +271,13 @@ export interface RawHarnessFile {
     mode?: VcsMode;
     perforce?: Partial<PerforceVcsConfig>;
   };
+  orchestrator?: {
+    policy?: OrchestratorPolicy | null;
+    delegateTiers?: string[] | null;
+    intentKeywords?: string[] | null;
+    allowPaths?: string[] | null;
+    blockShellWrites?: boolean | null;
+  } | null;
   inprocExtensions?: string[] | null;
 }
 
@@ -468,6 +515,64 @@ function applyRawLayer(target: HarnessConfig, layer: RawHarnessFile): void {
       if (typeof p4.timeoutMs === "number" && Number.isFinite(p4.timeoutMs) && p4.timeoutMs >= 1000) {
         target.vcs.perforce.timeoutMs = Math.floor(p4.timeoutMs);
       }
+    }
+  }
+
+  if (layer.orchestrator === null) {
+    target.orchestrator = createDefaultOrchestratorConfig();
+  } else if (layer.orchestrator && typeof layer.orchestrator === "object") {
+    if (!target.orchestrator) {
+      target.orchestrator = createDefaultOrchestratorConfig();
+    }
+    const orch = layer.orchestrator;
+    if (orch.policy === null) {
+      target.orchestrator.policy = "tier";
+    } else if (typeof orch.policy === "string") {
+      const normalizedPolicy = orch.policy.trim().toLowerCase();
+      if (VALID_ORCHESTRATOR_POLICY.has(normalizedPolicy)) {
+        target.orchestrator.policy = normalizedPolicy as OrchestratorPolicy;
+      }
+    }
+    if (orch.delegateTiers === null) {
+      target.orchestrator.delegateTiers = [...DEFAULT_ORCHESTRATOR_DELEGATE_TIERS];
+    } else if (Array.isArray(orch.delegateTiers)) {
+      target.orchestrator.delegateTiers = Array.from(
+        new Set(
+          orch.delegateTiers
+            .filter((t): t is string => typeof t === "string")
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      );
+    }
+    if (orch.intentKeywords === null) {
+      target.orchestrator.intentKeywords = [...DEFAULT_ORCHESTRATOR_INTENT_KEYWORDS];
+    } else if (Array.isArray(orch.intentKeywords)) {
+      target.orchestrator.intentKeywords = Array.from(
+        new Set(
+          orch.intentKeywords
+            .filter((k): k is string => typeof k === "string")
+            .map((k) => k.trim())
+            .filter(Boolean),
+        ),
+      );
+    }
+    if (orch.allowPaths === null) {
+      target.orchestrator.allowPaths = [];
+    } else if (Array.isArray(orch.allowPaths)) {
+      target.orchestrator.allowPaths = Array.from(
+        new Set(
+          orch.allowPaths
+            .filter((p): p is string => typeof p === "string")
+            .map((p) => p.trim())
+            .filter(Boolean),
+        ),
+      );
+    }
+    if (orch.blockShellWrites === null) {
+      target.orchestrator.blockShellWrites = true;
+    } else if (typeof orch.blockShellWrites === "boolean") {
+      target.orchestrator.blockShellWrites = orch.blockShellWrites;
     }
   }
 
@@ -761,6 +866,7 @@ function createBaseConfig(): HarnessConfig {
         timeoutMs: 10000,
       },
     },
+    orchestrator: createDefaultOrchestratorConfig(),
   };
 }
 

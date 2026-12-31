@@ -29,6 +29,13 @@
       "timeoutMs": 10000
     }
   },
+  "orchestrator": {
+    "policy": "tier",
+    "delegateTiers": ["plan", "deep"],
+    "intentKeywords": ["编排", "派发", "分发", "并行实现", "orchestrate", "delegate", "dispatch"],
+    "allowPaths": ["herdr-tasks/**"],
+    "blockShellWrites": true
+  },
   "tiers": {
     "deep": {
       "provider": "anthropic",

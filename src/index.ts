@@ -6,11 +6,14 @@ import { Type } from "typebox";
 import {
   type HarnessConfig,
   type IsolationMode,
+  type OrchestratorPolicy,
   type ResolvedRoleModel,
   type ThinkingLevel,
+  VALID_ORCHESTRATOR_POLICY,
   VALID_THINKING,
   type WorkerRuntimeMode,
   cloneBuiltinRoles,
+  createDefaultOrchestratorConfig,
   detectCurrentRole,
   getOverlaysStorageDir,
   getReportsStorageDir,
@@ -19,7 +22,12 @@ import {
   pruneTaskStorageDir,
   resolveRoleModel,
 } from "./config.ts";
-import { registerOrchestratorGuards } from "./guards.ts";
+import {
+  type OrchestratorDelegationState,
+  evaluateOrchestratorDelegationState,
+  registerOrchestratorGuards,
+  resolveActiveTierId,
+} from "./guards.ts";
 import {
   type TerminalDetail,
   attachSplitLayout,
@@ -75,6 +83,20 @@ export interface HerdrOrchestratorOptions {
 
 interface FooterStatusTracker {
   seq: number;
+  getDelegationState?: () => OrchestratorDelegationState | null;
+}
+
+function formatDelegationFooterTag(
+  state: OrchestratorDelegationState | null | undefined,
+): string | null {
+  if (!state?.locked) return null;
+  if (state.trigger === "tier") {
+    return `lock:${state.activeTierId ?? "tier"}`;
+  }
+  if (state.trigger === "intent") {
+    return "lock:intent";
+  }
+  return "lock:strict";
 }
 
 function safeSetFooterStatus(ctx: ExtensionContext, text: string | undefined): void {
@@ -101,10 +123,11 @@ async function refreshFooterStatus(
     return;
   }
 
+  const lockTag = formatDelegationFooterTag(tracker?.getDelegationState?.());
   const parentAddress = process.env.HC_TERMINAL_ID;
   if (!parentAddress) {
     if (tracker) tracker.seq += 1;
-    safeSetFooterStatus(ctx, undefined);
+    safeSetFooterStatus(ctx, lockTag ?? undefined);
     return;
   }
 
@@ -122,14 +145,14 @@ async function refreshFooterStatus(
 
   const liveChildren = children.filter((c) => c.state === "live");
   if (liveChildren.length === 0) {
-    safeSetFooterStatus(ctx, undefined);
+    safeSetFooterStatus(ctx, lockTag ?? undefined);
     return;
   }
 
   const summary = liveChildren
     .map((c) => `${c.name ?? c.address}:${c.agentStatus ?? "idle"}`)
     .join(" ");
-  safeSetFooterStatus(ctx, `hc[${summary}]`);
+  safeSetFooterStatus(ctx, lockTag ? `hc[${summary}] ${lockTag}` : `hc[${summary}]`);
 }
 
 export function buildDispatchPayload(
@@ -187,6 +210,7 @@ async function switchModeCommand(
   ctx: ExtensionContext,
   commandName: string,
   rawArgs: string | undefined,
+  onTierSwitched?: (tierId: string, model: { provider: string; id: string }) => Promise<void> | void,
 ): Promise<void> {
   let config: HarnessConfig;
   try {
@@ -244,6 +268,7 @@ async function switchModeCommand(
   }
 
   pi.setThinkingLevel(thinking);
+  await onTierSwitched?.(cmdSpec.tier, { provider: model.provider, id: model.id });
   ctx.ui.notify(
     `已切换 /${commandName} [${cmdSpec.tier}] → ${tier.provider}/${tier.model} (thinking: ${thinking})`,
     "info",
@@ -456,7 +481,15 @@ export default function herdrOrchestrator(
   if (!process.env.PYTHONIOENCODING) process.env.PYTHONIOENCODING = "utf-8";
 
   const deferredReapDelaysMs = options?.deferredReapDelaysMs ?? DEFAULT_DEFERRED_REAP_DELAYS_MS;
-  const footerTracker: FooterStatusTracker = { seq: 0 };
+  let sessionPolicyOverride: OrchestratorPolicy | null = null;
+  let lastSwitchedTierId: string | null = null;
+  let lastKnownModel: { provider?: string; id?: string } | null = null;
+  let currentTurnDelegationState: OrchestratorDelegationState | null = null;
+
+  const footerTracker: FooterStatusTracker = {
+    seq: 0,
+    getDelegationState: () => currentTurnDelegationState,
+  };
 
   pi.registerFlag("role", {
     description: "Active sub-agent role ID managed by herdr-orchestrator",
@@ -478,8 +511,37 @@ export default function herdrOrchestrator(
   const scopedSingletonNameByRole = new Map<string, string>();
   let reapQueue: Promise<void> = Promise.resolve();
 
+  const recomputeDelegationState = (
+    cwd: string,
+    model?: { provider?: string; id?: string } | null,
+    prompt?: string | null,
+  ): OrchestratorDelegationState | null => {
+    if (currentRole) {
+      currentTurnDelegationState = null;
+      return null;
+    }
+    let cfg: HarnessConfig;
+    try {
+      cfg = loadHarnessConfig(cwd);
+    } catch {
+      currentTurnDelegationState = null;
+      return null;
+    }
+    const effectiveModel = model !== undefined ? model : lastKnownModel;
+    const activeTierId = resolveActiveTierId(cfg, effectiveModel, lastSwitchedTierId);
+    const state = evaluateOrchestratorDelegationState({
+      config: cfg,
+      policyOverride: sessionPolicyOverride,
+      activeTierId,
+      prompt: prompt ?? null,
+    });
+    currentTurnDelegationState = state;
+    return state;
+  };
+
   registerOrchestratorGuards(pi, currentRole, {
     hasMaybeActiveChildren: () => hasKnownChildren || inFlightAddresses.size > 0,
+    getDelegationState: () => currentTurnDelegationState,
   });
 
   const clearDeferredReap = (): void => {
@@ -501,6 +563,10 @@ export default function herdrOrchestrator(
     sessionGeneration += 1;
     clearDeferredReap();
     clearKeepIdleTimer();
+    sessionPolicyOverride = null;
+    lastSwitchedTierId = null;
+    lastKnownModel = null;
+    currentTurnDelegationState = null;
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
@@ -512,6 +578,10 @@ export default function herdrOrchestrator(
     sessionGeneration += 1;
     clearDeferredReap();
     clearKeepIdleTimer();
+    sessionPolicyOverride = null;
+    lastSwitchedTierId = null;
+    lastKnownModel = ctx.model ?? null;
+    currentTurnDelegationState = null;
     inFlightAddresses.clear();
     minTurnByAddress.clear();
     idleSinceByAddress.clear();
@@ -529,6 +599,8 @@ export default function herdrOrchestrator(
     } catch {
       // Ignore non-fatal storage GC errors
     }
+
+    recomputeDelegationState(ctx.cwd, ctx.model ?? null, null);
 
     const parentAddress = process.env.HC_TERMINAL_ID;
     if (!parentAddress) {
@@ -563,6 +635,7 @@ export default function herdrOrchestrator(
       },
       tiers: {},
       roles: cloneBuiltinRoles(),
+      orchestrator: createDefaultOrchestratorConfig(),
     };
   }
 
@@ -573,7 +646,20 @@ export default function herdrOrchestrator(
     pi.registerCommand(cmdName, {
       description: desc,
       handler: async (args, ctx) => {
-        await switchModeCommand(pi, ctx, cmdName, args);
+        await switchModeCommand(pi, ctx, cmdName, args, async (tierId, model) => {
+          lastSwitchedTierId = tierId;
+          lastKnownModel = model;
+          if (!currentRole) {
+            recomputeDelegationState(ctx.cwd, model, null);
+            await refreshFooterStatus(
+              pi,
+              ctx,
+              null,
+              hasKnownChildren ? undefined : [],
+              footerTracker,
+            );
+          }
+        });
       },
     });
   }
@@ -585,6 +671,121 @@ export default function herdrOrchestrator(
   }
 
   registerRolesCommand(pi);
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    lastKnownModel = ctx.model ?? null;
+    const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : null;
+    const state = recomputeDelegationState(ctx.cwd, ctx.model ?? null, prompt);
+    await refreshFooterStatus(
+      pi,
+      ctx,
+      null,
+      hasKnownChildren ? undefined : [],
+      footerTracker,
+    );
+
+    if (!state?.locked) return;
+
+    const triggerParts: string[] = [];
+    if (state.trigger === "tier" || state.triggers?.includes("tier")) {
+      triggerParts.push(`tier=${state.activeTierId ?? "tier"}`);
+    }
+    if (state.trigger === "intent" || state.triggers?.includes("intent")) {
+      triggerParts.push(`keyword="${state.matchedKeyword ?? "intent"}"`);
+    }
+    if (state.trigger === "strict") {
+      triggerParts.push("strict");
+    }
+    const triggerInfo = triggerParts.join(", ") || state.trigger || "locked";
+    const notice =
+      `\n\n<orchestrator_delegation policy="${state.policy}" trigger="${triggerInfo}">\n` +
+      `当前回合已启用主会话编排委派锁（${triggerInfo}）。\n` +
+      `- 禁止主会话直接调用 \`edit\` / \`write\`（允许路径与 \`herdr-tasks\` 任务单目录除外）或使用 Shell 文件写入/重定向修改业务代码。\n` +
+      `- 请先完成必要的只读分析/规划，然后统一通过 \`herdr_dispatch\` 派发 \`implementer\`（或 DAG \`workers\` + \`verify\`）执行实现与验证。\n` +
+      `- 如用户明确要求在主会话直接修改，可提示用户执行 \`/delegate off\` 临时关闭委派锁。\n` +
+      `</orchestrator_delegation>`;
+
+    return { systemPrompt: `${event.systemPrompt}${notice}` };
+  });
+
+  pi.on("agent_end", async (_event, ctx) => {
+    recomputeDelegationState(ctx.cwd, ctx.model ?? lastKnownModel, null);
+    await refreshFooterStatus(
+      pi,
+      ctx,
+      null,
+      hasKnownChildren ? undefined : [],
+      footerTracker,
+    );
+  });
+
+  pi.registerCommand("delegate", {
+    description: "查看或覆盖当前会话的编排委派锁策略：/delegate [status|off|intent|tier|strict]",
+    handler: async (rawArgs, ctx) => {
+      const arg = (rawArgs?.trim().toLowerCase() ?? "") || "status";
+      let cfg: HarnessConfig;
+      try {
+        cfg = loadHarnessConfig(ctx.cwd);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.ui.notify(`/delegate: 配置加载失败 — ${msg}`, "error");
+        return;
+      }
+
+      const orch = cfg.orchestrator ?? createDefaultOrchestratorConfig();
+      if (arg === "status") {
+        lastKnownModel = ctx.model ?? lastKnownModel;
+        const activeTierId = resolveActiveTierId(cfg, lastKnownModel, lastSwitchedTierId);
+        const effectiveState = evaluateOrchestratorDelegationState({
+          config: cfg,
+          policyOverride: sessionPolicyOverride,
+          activeTierId,
+          prompt: currentTurnDelegationState?.matchedKeyword ?? null,
+        });
+        const overrideTag = sessionPolicyOverride ? "（当前会话覆盖）" : "（配置默认）";
+        const lockLabel = effectiveState.locked
+          ? `已锁定 (${effectiveState.trigger}${effectiveState.activeTierId ? `:${effectiveState.activeTierId}` : ""}${effectiveState.matchedKeyword ? ` keyword="${effectiveState.matchedKeyword}"` : ""})`
+          : "未锁定";
+        ctx.ui.notify(
+          [
+            `编排委派锁状态: ${lockLabel}`,
+            `- 生效策略: ${effectiveState.policy} ${overrideTag}`,
+            `- 当前档位: ${activeTierId ?? "(未匹配)"}`,
+            `- 委派档位 (delegateTiers): ${orch.delegateTiers.join(", ") || "(无)"}`,
+            `- 意图关键词 (intentKeywords): ${orch.intentKeywords.join(", ") || "(无)"}`,
+            `- 允许直写路径 (allowPaths): ${orch.allowPaths.join(", ") || "(无，仅 herdr-tasks 默认豁免)"}`,
+            `- 拦截 Shell 写入 (blockShellWrites): ${orch.blockShellWrites}`,
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (!VALID_ORCHESTRATOR_POLICY.has(arg)) {
+        ctx.ui.notify(
+          "用法: /delegate [status|off|intent|tier|strict]",
+          "warning",
+        );
+        return;
+      }
+
+      sessionPolicyOverride = arg as OrchestratorPolicy;
+      lastKnownModel = ctx.model ?? lastKnownModel;
+      const nextState = recomputeDelegationState(ctx.cwd, lastKnownModel, null);
+      await refreshFooterStatus(
+        pi,
+        ctx,
+        null,
+        hasKnownChildren ? undefined : [],
+        footerTracker,
+      );
+      const lockText = nextState?.locked ? `已锁定 (${nextState.trigger})` : "未锁定";
+      ctx.ui.notify(
+        `当前会话编排委派策略已切换为 "${sessionPolicyOverride}"（当前状态: ${lockText}）。`,
+        "info",
+      );
+    },
+  });
 
   const runSerializedReap = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = reapQueue.then(fn, fn);
@@ -784,6 +985,7 @@ export default function herdrOrchestrator(
       "Dispatch or reuse a sub-agent role (built-in: scout, implementer, reviewer) in a Herdr split pane",
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to sub-agent roles (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) instead of manually constructing hc run or herdr-app split commands.",
+      "When the user requests orchestration/delegation/dispatch (e.g. '编排', '派发', '分发', '并行实现', 'orchestrate', 'delegate', 'dispatch') or when the orchestrator delegation lock is active (e.g. on plan/deep tier), do not edit/write project files directly — delegate implementation via herdr_dispatch (implementer or DAG workers + verify).",
       "For single-worker dispatch, prefer wait: true to wait synchronously and receive the worker's report inline in the tool result without extra glue turns.",
       "For parallel multi-worker dispatch, prefer a single `herdr_dispatch({ workers: [...], wait: true })` call to launch all workers concurrently and receive all reports inline in one result; only pass `wait: false` with a dedicated `hc wait --children any --timeout 600` bash turn when you need streaming first-finished handling.",
       "Never mix `hc wait` with other tool calls in the same batch.",

@@ -2,6 +2,8 @@ import path from "node:path";
 import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import {
   type HarnessConfig,
+  type OrchestratorPolicy,
+  createDefaultOrchestratorConfig,
   getAgentDir,
   getTaskStorageDir,
   loadHarnessConfigCached,
@@ -52,8 +54,20 @@ const NESTED_HERDR_OPEN_RE = new RegExp(
   "i",
 );
 
+export type OrchestratorDelegationTrigger = "intent" | "tier" | "strict" | null;
+
+export interface OrchestratorDelegationState {
+  locked: boolean;
+  policy: OrchestratorPolicy;
+  trigger: OrchestratorDelegationTrigger;
+  activeTierId?: string | null;
+  matchedKeyword?: string | null;
+  triggers?: Array<"intent" | "tier" | "strict">;
+}
+
 export interface OrchestratorGuardOptions {
   hasMaybeActiveChildren?: () => boolean;
+  getDelegationState?: () => OrchestratorDelegationState | null;
 }
 
 const HEREDOC_OP_RE = /^<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\([^\s;&|<>()'"]+)|([^\s;&|<>()'"]+))/;
@@ -250,6 +264,292 @@ function isInsideDir(targetAbs: string, dirAbs: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+function normalizeMatchPath(rawPath: string): string {
+  const posix = rawPath.replace(/\\/g, "/");
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const normalized = normalizeMatchPath(pattern).replace(/^\.\//, "");
+  let regex = "^";
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch === "*") {
+      if (normalized[i + 1] === "*") {
+        if (normalized[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+function isPathAllowedByPatterns(
+  targetAbs: string,
+  cwd: string,
+  patterns: readonly string[],
+): boolean {
+  if (!patterns.length) return false;
+  const resolvedCwd = path.resolve(cwd);
+  const relRaw = path.relative(resolvedCwd, targetAbs);
+  const isInsideCwd = relRaw === "" || (!relRaw.startsWith("..") && !path.isAbsolute(relRaw));
+  const relNorm = isInsideCwd ? normalizeMatchPath(relRaw) : null;
+  const absNorm = normalizeMatchPath(targetAbs);
+
+  for (const raw of patterns) {
+    const pattern = raw.trim();
+    if (!pattern) continue;
+    if (pattern.includes("*") || pattern.includes("?")) {
+      const re = globToRegExp(pattern);
+      const isAbsPattern = path.isAbsolute(pattern) || /^[A-Za-z]:[\\/]/.test(pattern);
+      if (isAbsPattern) {
+        if (re.test(absNorm)) return true;
+      } else if (relNorm !== null && re.test(relNorm)) {
+        return true;
+      }
+      continue;
+    }
+
+    const patternAbs = path.resolve(resolvedCwd, pattern);
+    if (isInsideDir(targetAbs, patternAbs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function matchesOrchestratorIntent(
+  prompt: string,
+  keywords: readonly string[],
+): string | null {
+  if (!prompt || !Array.isArray(keywords) || keywords.length === 0) return null;
+  const promptLower = prompt.toLowerCase();
+  for (const raw of keywords) {
+    const keyword = raw.trim();
+    if (!keyword) continue;
+    if (promptLower.includes(keyword.toLowerCase())) {
+      return keyword;
+    }
+  }
+  return null;
+}
+
+export function resolveActiveTierId(
+  config: HarnessConfig,
+  model?: { provider?: string; id?: string } | null,
+  tierOverride?: string | null,
+): string | null {
+  const overrideId = tierOverride?.trim().toLowerCase() || null;
+  const modelProvider = model?.provider?.trim() || "";
+  const modelId = model?.id?.trim() || "";
+  const hasModel = Boolean(modelProvider && modelId);
+
+  if (overrideId) {
+    const overrideSpec = config.tiers[overrideId];
+    if (!hasModel) return overrideId;
+    if (!overrideSpec) return overrideId;
+    if (overrideSpec.provider === modelProvider && overrideSpec.model === modelId) {
+      return overrideId;
+    }
+  }
+
+  if (!hasModel) return null;
+  for (const [tierId, spec] of Object.entries(config.tiers)) {
+    if (spec.provider === modelProvider && spec.model === modelId) {
+      return tierId;
+    }
+  }
+  return null;
+}
+
+export function evaluateOrchestratorDelegationState(params: {
+  config: HarnessConfig;
+  policyOverride?: OrchestratorPolicy | null;
+  activeTierId?: string | null;
+  prompt?: string | null;
+}): OrchestratorDelegationState {
+  const orch = params.config.orchestrator ?? createDefaultOrchestratorConfig();
+  const policy: OrchestratorPolicy = params.policyOverride ?? orch.policy ?? "tier";
+  const activeTierId = params.activeTierId?.trim().toLowerCase() || null;
+
+  if (policy === "off") {
+    return {
+      locked: false,
+      policy: "off",
+      trigger: null,
+      activeTierId,
+      matchedKeyword: null,
+    };
+  }
+
+  if (policy === "strict") {
+    return {
+      locked: true,
+      policy: "strict",
+      trigger: "strict",
+      activeTierId,
+      matchedKeyword: null,
+      triggers: ["strict"],
+    };
+  }
+
+  const matchedKeyword = params.prompt
+    ? matchesOrchestratorIntent(params.prompt, orch.intentKeywords)
+    : null;
+
+  if (policy === "intent") {
+    if (matchedKeyword) {
+      return {
+        locked: true,
+        policy: "intent",
+        trigger: "intent",
+        activeTierId,
+        matchedKeyword,
+        triggers: ["intent"],
+      };
+    }
+    return {
+      locked: false,
+      policy: "intent",
+      trigger: null,
+      activeTierId,
+      matchedKeyword: null,
+    };
+  }
+
+  // policy === "tier"
+  const tierMatched = Boolean(
+    activeTierId && orch.delegateTiers.some((t) => t.trim().toLowerCase() === activeTierId),
+  );
+  const triggers: Array<"intent" | "tier" | "strict"> = [];
+  if (tierMatched) triggers.push("tier");
+  if (matchedKeyword) triggers.push("intent");
+
+  if (tierMatched) {
+    return {
+      locked: true,
+      policy: "tier",
+      trigger: "tier",
+      activeTierId,
+      matchedKeyword,
+      triggers,
+    };
+  }
+  if (matchedKeyword) {
+    return {
+      locked: true,
+      policy: "tier",
+      trigger: "intent",
+      activeTierId,
+      matchedKeyword,
+      triggers,
+    };
+  }
+  return {
+    locked: false,
+    policy: "tier",
+    trigger: null,
+    activeTierId,
+    matchedKeyword: null,
+  };
+}
+
+export interface ParentDelegationGuardParams {
+  cwd: string;
+  config: HarnessConfig;
+  delegationState: OrchestratorDelegationState | null | undefined;
+  toolName: string;
+  input?: unknown;
+}
+
+function formatDelegationTriggerDesc(state: OrchestratorDelegationState): string {
+  if (state.trigger === "tier" && state.matchedKeyword) {
+    return `档位 "${state.activeTierId ?? "tier"}" + 关键词 "${state.matchedKeyword}"`;
+  }
+  if (state.trigger === "tier") {
+    return `档位 "${state.activeTierId ?? "tier"}"`;
+  }
+  if (state.trigger === "intent") {
+    return `关键词 "${state.matchedKeyword ?? "intent"}"`;
+  }
+  return "policy=strict";
+}
+
+export function evaluateParentDelegationGuard(
+  params: ParentDelegationGuardParams,
+): { block: true; reason: string } | undefined {
+  const { cwd, config, delegationState, toolName, input } = params;
+  if (!delegationState?.locked) return undefined;
+
+  const orch = config.orchestrator ?? createDefaultOrchestratorConfig();
+  const triggerDesc = formatDelegationTriggerDesc(delegationState);
+
+  if (toolName === "write" || toolName === "edit") {
+    const rawPath =
+      input && typeof input === "object" && "path" in input
+        ? (input as { path?: unknown }).path
+        : undefined;
+    if (typeof rawPath === "string") {
+      const targetAbs = path.resolve(cwd, rawPath.replace(/^@/, ""));
+      const globalTasksRoot = path.join(getAgentDir(), "herdr-tasks");
+      const customTasksDir = getTaskStorageDir(cwd, config);
+
+      if (
+        isInsideDir(targetAbs, globalTasksRoot) ||
+        isInsideDir(targetAbs, customTasksDir) ||
+        isPathAllowedByPatterns(targetAbs, cwd, orch.allowPaths)
+      ) {
+        return undefined;
+      }
+    }
+    return {
+      block: true,
+      reason:
+        `主会话编排委派锁已激活（policy: ${delegationState.policy}，触发: ${triggerDesc}）：` +
+        `禁止主会话直接调用 \`${toolName}\` 修改文件。请改用 \`herdr_dispatch\` 派发 \`implementer\`（或 DAG \`workers\` + \`verify\`）执行修改；` +
+        `如需临时解除限制，请执行 \`/delegate off\`。`,
+    };
+  }
+
+  if (toolName === "bash" || toolName === "powershell") {
+    if (!orch.blockShellWrites) return undefined;
+    const rawCmd =
+      input && typeof input === "object" && "command" in input
+        ? (input as { command?: unknown }).command
+        : undefined;
+    if (typeof rawCmd !== "string" || !rawCmd) return undefined;
+
+    const scannedCmd = stripShellDataPayloads(rawCmd);
+    if (
+      HC_FILE_MUTATION_RE.test(scannedCmd) ||
+      COW_SHELL_TOOL_WRITE_RE.test(scannedCmd) ||
+      COW_SHELL_REDIRECT_RE.test(scannedCmd)
+    ) {
+      return {
+        block: true,
+        reason:
+          `主会话编排委派锁已激活（policy: ${delegationState.policy}，触发: ${triggerDesc}）：` +
+          `禁止主会话通过 Shell 写入/重定向或文件变更命令直接修改工作区。请改用 \`herdr_dispatch\` 派发 \`implementer\`（或 DAG \`workers\` + \`verify\`）执行修改；` +
+          `如需临时解除限制，请执行 \`/delegate off\`。`,
+      };
+    }
+  }
+
+  return undefined;
+}
+
 function extractShellCommand(event: { toolName: string; input: unknown }): string | null {
   if (event.toolName !== "bash" && event.toolName !== "powershell") return null;
   if (event.input && typeof event.input === "object" && "command" in event.input) {
@@ -411,7 +711,20 @@ export function registerOrchestratorGuards(
       return;
     }
 
-    // 2. Parent session single-writer collision lock
+    // 2. Parent session orchestrator delegation lock (applies even with zero active children / no HC_TERMINAL_ID)
+    const delegationState = options?.getDelegationState?.() ?? null;
+    if (delegationState?.locked) {
+      const delegationVerdict = evaluateParentDelegationGuard({
+        cwd: ctx.cwd,
+        config,
+        delegationState,
+        toolName: event.toolName,
+        input: event.input,
+      });
+      if (delegationVerdict) return delegationVerdict;
+    }
+
+    // 3. Parent session single-writer collision lock
     const parentAddress = process.env.HC_TERMINAL_ID;
     if (!parentAddress) return;
 
