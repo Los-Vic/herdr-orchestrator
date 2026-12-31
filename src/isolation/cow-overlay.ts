@@ -103,11 +103,86 @@ export function toPosixRelPath(cwd: string, absPath: string): string {
   return path.relative(path.resolve(cwd), path.resolve(absPath)).split(path.sep).join("/");
 }
 
+function isRelInside(rel: string): boolean {
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith("../") &&
+      !path.isAbsolute(rel))
+  );
+}
+
+function resolveExistingAncestorRealpath(absPath: string, depth = 0): string {
+  if (depth > 32) {
+    const err = new Error(`Too many levels of symbolic links: ${absPath}`) as NodeJS.ErrnoException;
+    err.code = "ELOOP";
+    throw err;
+  }
+  const missingSegments: string[] = [];
+  let cur = path.resolve(absPath);
+  while (true) {
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        const parent = path.dirname(cur);
+        if (parent === cur) {
+          return path.resolve(absPath);
+        }
+        missingSegments.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      throw err;
+    }
+
+    let realBase: string;
+    if (st.isSymbolicLink()) {
+      try {
+        realBase = fs.realpathSync(cur);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          const linkTarget = fs.readlinkSync(cur);
+          const resolvedTarget = path.resolve(path.dirname(cur), linkTarget);
+          realBase = resolveExistingAncestorRealpath(resolvedTarget, depth + 1);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      realBase = fs.realpathSync(cur);
+    }
+
+    if (missingSegments.length === 0) {
+      return realBase;
+    }
+    missingSegments.reverse();
+    return path.join(realBase, ...missingSegments);
+  }
+}
+
 export function isInsideWorkspace(cwd: string, targetAbs: string): boolean {
   const rootKey = normalizePathKey(cwd);
   const targetKey = normalizePathKey(targetAbs);
   const rel = path.relative(rootKey, targetKey);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  if (!isRelInside(rel)) {
+    return false;
+  }
+  if (!fs.existsSync(cwd)) {
+    return true;
+  }
+  try {
+    const realCwd = normalizePathKey(fs.realpathSync(path.resolve(cwd)));
+    const realTarget = normalizePathKey(resolveExistingAncestorRealpath(path.resolve(targetAbs)));
+    const realRel = path.relative(realCwd, realTarget);
+    return isRelInside(realRel);
+  } catch {
+    return false;
+  }
 }
 
 export function detectBufferFormatting(buf: Buffer | null): FileFormattingMeta {

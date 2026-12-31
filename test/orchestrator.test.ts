@@ -104,6 +104,7 @@ const {
   cleanupWorkerReportSlot,
   prepareWorkerReportSlot,
   resolveCliToolsArg,
+  safeReportStem,
   writeWorkerReport,
 } = await import("../src/report.ts");
 const { getRolesArgumentCompletions } = await import("../src/roles-command.ts");
@@ -5156,5 +5157,20 @@ describe("orchestrator delegation lock (intent + tier)", () => {
       else process.env.HC_TERMINAL_ID = prevHcId;
       invalidateHarnessConfigCache();
     }
+  });
+});
+
+describe("safeReportStem collision prevention", () => {
+  it("preserves plain addresses and appends distinct SHA-1 suffixes for sanitized stems", () => {
+    assert.equal(safeReportStem("t3d"), "t3d");
+    const colon = safeReportStem("a:b");
+    const slash = safeReportStem("a/b");
+    const underscore = safeReportStem("a_b");
+    assert.notEqual(colon, slash);
+    assert.notEqual(colon, underscore);
+    assert.notEqual(slash, underscore);
+    assert.match(colon, /^a_b_[0-9a-f]{40}$/);
+    assert.match(slash, /^a_b_[0-9a-f]{40}$/);
+    assert.match(underscore, /^a_b_[0-9a-f]{40}$/);
   });
 });

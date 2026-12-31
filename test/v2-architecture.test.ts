@@ -119,7 +119,8 @@ if (typeof module.registerHooks === "function") {
 }
 
 const { evaluateWorkerShellCommand, registerOrchestratorGuards } = await import("../src/guards.ts");
-const { CowOverlay } = await import("../src/isolation/cow-overlay.ts");
+const { CowOverlay, isInsideWorkspace } = await import("../src/isolation/cow-overlay.ts");
+const { executeV2Dispatch } = await import("../src/scheduler/v2-dispatcher.ts");
 const { mergeThreeWayText, mergeWorkerOverlays } = await import("../src/isolation/merge-engine.ts");
 const {
   buildCleanP4ChangeForm,
@@ -131,6 +132,7 @@ const {
 } = await import("../src/vcs/p4-adapter.ts");
 const { invalidateVcsCache } = await import("../src/vcs/detector.ts");
 const { executeDag, normalizeAndValidateDag } = await import("../src/scheduler/dag-scheduler.ts");
+const { truncateVerifyOutput } = await import("../src/scheduler/verify-loop.ts");
 const { default: herdrOrchestrator } = await import("../src/index.ts");
 
 const tempDirs: string[] = [];
@@ -1338,6 +1340,577 @@ describe("Hybrid smart routing (Strategy A) & inproc structured live telemetry",
       else process.env.PI_CODING_AGENT_DIR = prevAgent;
       if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
       else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+});
+
+describe("DAG deadlock regressions, verify truncation, merge conflicts & guards", () => {
+  it("does not deadlock when mixing overlay and isolation:none writable nodes in the same DAG", async () => {
+    const events: string[] = [];
+    const nodes = normalizeAndValidateDag([
+      { id: "node1", role: "implementer", task: "overlay task", writable: true, usesOverlay: true, meta: {} },
+      { id: "node2", role: "implementer", task: "non-overlay task 2", writable: true, usesOverlay: false, meta: {} },
+      { id: "node3", role: "implementer", task: "non-overlay task 3", writable: true, usesOverlay: false, meta: {} },
+      {
+        id: "node4",
+        role: "implementer",
+        task: "join task",
+        writable: false,
+        usesOverlay: false,
+        dependsOn: ["node2", "node3"],
+        meta: {},
+      },
+    ]);
+
+    const runPromise = executeDag({
+      nodes,
+      maxConcurrency: 4,
+      executeNode: async (node) => {
+        events.push(`start:${node.id}`);
+        await new Promise((r) => setTimeout(r, 10));
+        events.push(`end:${node.id}`);
+        return { status: "completed", report: `${node.id} ok`, result: { id: node.id } };
+      },
+      flushOverlayWave: async (waveNodes) => {
+        events.push(`flush:${waveNodes.map((w) => w.node.id).join(",")}`);
+        return { ok: true };
+      },
+    });
+
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("DAG timed out (deadlock regression A)")), 2000),
+    );
+    const result = await Promise.race([runPromise, timeout]);
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.wavesFlushed, 1);
+    assert.ok(result.outcomes.every((o) => o.status === "completed"));
+
+    const flushIdx = events.indexOf("flush:node1");
+    assert.ok(flushIdx > events.indexOf("end:node1"), "node1 must finish before flush");
+    assert.ok(flushIdx < events.indexOf("start:node2"), "flush must happen before node2 starts");
+    assert.ok(flushIdx < events.indexOf("start:node3"), "flush must happen before node3 starts");
+    assert.ok(events.indexOf("end:node2") < events.indexOf("start:node4"));
+    assert.ok(events.indexOf("end:node3") < events.indexOf("start:node4"));
+  });
+
+  it("does not deadlock on transitive chain A(overlay) -> B(non-overlay) -> C(overlay)", async () => {
+    const events: string[] = [];
+    const nodes = normalizeAndValidateDag([
+      { id: "A", role: "implementer", task: "wave 1", writable: true, usesOverlay: true, meta: {} },
+      { id: "B", role: "implementer", task: "middle", writable: true, usesOverlay: false, dependsOn: ["A"], meta: {} },
+      { id: "C", role: "implementer", task: "wave 2", writable: true, usesOverlay: true, dependsOn: ["B"], meta: {} },
+    ]);
+
+    const runPromise = executeDag({
+      nodes,
+      maxConcurrency: 3,
+      executeNode: async (node) => {
+        events.push(`start:${node.id}`);
+        await new Promise((r) => setTimeout(r, 10));
+        events.push(`end:${node.id}`);
+        return { status: "completed", report: `${node.id} ok`, result: { id: node.id } };
+      },
+      flushOverlayWave: async (waveNodes) => {
+        events.push(`flush:${waveNodes.map((w) => w.node.id).join(",")}`);
+        return { ok: true };
+      },
+    });
+
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("DAG timed out (deadlock regression B)")), 2000),
+    );
+    const result = await Promise.race([runPromise, timeout]);
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.wavesFlushed, 2);
+    assert.deepEqual(events, [
+      "start:A",
+      "end:A",
+      "flush:A",
+      "start:B",
+      "end:B",
+      "start:C",
+      "end:C",
+      "flush:C",
+    ]);
+  });
+
+  it("marks awaiting_flush nodes as aborted when signal aborts before wave flush", async () => {
+    const ac = new AbortController();
+    const nodes = normalizeAndValidateDag([
+      { id: "w1", role: "implementer", task: "fast overlay", writable: true, usesOverlay: true, meta: {} },
+      { id: "w2", role: "implementer", task: "slow overlay", writable: true, usesOverlay: true, meta: {} },
+    ]);
+
+    const result = await executeDag({
+      nodes,
+      maxConcurrency: 2,
+      signal: ac.signal,
+      executeNode: async (node) => {
+        if (node.id === "w1") {
+          return { status: "completed", report: "w1 ready", result: {} };
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        ac.abort();
+        return { status: "aborted", report: "w2 aborted", result: {} };
+      },
+      flushOverlayWave: async () => {
+        throw new Error("flushOverlayWave must not run after abort");
+      },
+    });
+
+    assert.equal(result.status, "aborted");
+    const w1 = result.outcomes.find((o) => o.id === "w1");
+    const w2 = result.outcomes.find((o) => o.id === "w2");
+    assert.equal(w1?.status, "aborted");
+    assert.match(w1?.error ?? "", /Aborted before overlay merge flush/);
+    assert.equal(w2?.status, "aborted");
+  });
+
+  it("runs global batchVerify only on the final overlay wave while node.verify runs per wave", async () => {
+    const cwd = makeTempDir("herdr-v2-batchverify-");
+    const agentDir = makeTempDir("herdr-v2-batchverify-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    const prevHc = process.env.HC_TERMINAL_ID;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HC_TERMINAL_ID = "t91";
+
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "a.txt"), "base-a\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "c.txt"), "base-c\n", "utf8");
+
+    const executedCmds: string[] = [];
+    let dispatchTool: {
+      name: string;
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal?: AbortSignal,
+        onUpdate?: (u: { details?: Record<string, unknown> }) => void,
+        ctx?: Record<string, unknown>,
+      ) => Promise<{ details: Record<string, unknown> }>;
+    } | undefined;
+
+    const fakePi = {
+      on: () => {},
+      registerTool: (t: typeof dispatchTool) => {
+        if (t?.name === "herdr_dispatch") dispatchTool = t;
+      },
+      registerCommand: () => {},
+      registerFlag: () => {},
+      getThinkingLevel: () => "medium",
+      exec: async (cmd: string, args: string[]) => {
+        const joined = [cmd, ...args].join(" ");
+        executedCmds.push(joined);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    herdrOrchestrator(fakePi as never, {
+      inprocSessionFactory: async (params) => ({
+        runTurn: async () => {
+          if (params.workerId === "A") {
+            const ops = params.overlay!.createToolOperations();
+            await ops.write.writeFile(path.join(cwd, "a.txt"), "updated-a\n");
+          } else if (params.workerId === "C") {
+            const ops = params.overlay!.createToolOperations();
+            await ops.write.writeFile(path.join(cwd, "c.txt"), "updated-c\n");
+          }
+          return {
+            report: `${params.workerId} done`,
+            reportStatus: "done" as const,
+            deliveredVia: "herdr_report" as const,
+            turns: 1,
+          };
+        },
+        dispose: () => {},
+      }),
+    });
+
+    try {
+      const res = await dispatchTool!.execute(
+        "bv-1",
+        {
+          nodes: [
+            { id: "A", role: "implementer", task: "edit a", isolation: "overlay", verify: ["echo verify-A"] },
+            { id: "B", role: "implementer", task: "middle", isolation: "none", dependsOn: ["A"] },
+            { id: "C", role: "implementer", task: "edit c", isolation: "overlay", dependsOn: ["B"], verify: ["echo verify-C"] },
+          ],
+          verify: ["echo verify-BATCH"],
+        },
+        undefined,
+        undefined,
+        {
+          cwd,
+          hasUI: true,
+          model: { provider: "google-vertex", id: "gemini-4-carbon" },
+          ui: { setStatus: () => {}, notify: () => {}, select: async () => undefined },
+        },
+      );
+
+      assert.equal(res.details.status, "completed");
+      const verifyACount = executedCmds.filter((c) => c.includes("verify-A")).length;
+      const verifyCCount = executedCmds.filter((c) => c.includes("verify-C")).length;
+      const batchCount = executedCmds.filter((c) => c.includes("verify-BATCH")).length;
+      assert.equal(verifyACount, 1, `expected verify-A once, cmds: ${JSON.stringify(executedCmds)}`);
+      assert.equal(verifyCCount, 1, `expected verify-C once, cmds: ${JSON.stringify(executedCmds)}`);
+      assert.equal(batchCount, 1, `expected verify-BATCH once (final wave only), cmds: ${JSON.stringify(executedCmds)}`);
+
+      const firstCIdx = executedCmds.findIndex((c) => c.includes("verify-C"));
+      const batchIdx = executedCmds.findIndex((c) => c.includes("verify-BATCH"));
+      assert.ok(batchIdx > firstCIdx, "batchVerify should execute in the final wave alongside/after C");
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+      if (prevHc === undefined) delete process.env.HC_TERMINAL_ID;
+      else process.env.HC_TERMINAL_ID = prevHc;
+    }
+  });
+
+  it("truncates oversized {{id.report}} injections (>12000 chars) and ignores bare {{id}}", async () => {
+    const headMarker = "HEAD_REPORT_MARKER_";
+    const tailMarker = "_TAIL_REPORT_MARKER";
+    const longReport = `${headMarker}${"X".repeat(15_000)}${tailMarker}`;
+    let capturedTask = "";
+
+    const nodes = normalizeAndValidateDag([
+      { id: "producer", role: "scout", task: "produce", writable: false, usesOverlay: false, meta: {} },
+      {
+        id: "consumer",
+        role: "implementer",
+        task: "raw={{producer}} injected={{producer.report}}",
+        writable: false,
+        usesOverlay: false,
+        dependsOn: ["producer"],
+        meta: {},
+      },
+    ]);
+
+    const result = await executeDag({
+      nodes,
+      executeNode: async (node, interpolatedTask) => {
+        if (node.id === "consumer") capturedTask = interpolatedTask;
+        return {
+          status: "completed",
+          report: node.id === "producer" ? longReport : "ok",
+          result: {},
+        };
+      },
+    });
+
+    assert.equal(result.status, "completed");
+    assert.ok(capturedTask.includes("raw={{producer}}"), "bare {{producer}} must not be replaced");
+    assert.ok(capturedTask.includes(headMarker), "head of report must be preserved");
+    assert.ok(capturedTask.includes(tailMarker), "tail of report must be preserved");
+    assert.match(capturedTask, /\.\.\. \[truncated \d+ chars\] \.\.\./);
+    assert.ok(capturedTask.length < longReport.length);
+  });
+
+  it("truncateVerifyOutput prioritizes stderr content when combined output is oversized", () => {
+    const bigStdout = `${"OUT_NOISE ".repeat(900)}STDOUT_TAIL_MARKER`;
+    const errText = `STDERR_HEAD_MARKER ${"E".repeat(500)} STDERR_TAIL_MARKER`;
+
+    const truncated = truncateVerifyOutput(bigStdout, errText);
+    assert.ok(truncated.includes("STDERR_HEAD_MARKER"));
+    assert.ok(truncated.includes("STDERR_TAIL_MARKER"));
+    assert.ok(truncated.includes("[stderr]"));
+    assert.ok(truncated.includes("stdout truncated"));
+    assert.ok(truncated.length <= 6100);
+
+    const hugeErr = `ERR_START_${"Z".repeat(6000)}_ERR_END`;
+    const truncatedHugeErr = truncateVerifyOutput("small stdout", hugeErr);
+    assert.ok(truncatedHugeErr.includes("ERR_START_"));
+    assert.ok(truncatedHugeErr.includes("_ERR_END"));
+    assert.match(truncatedHugeErr, /\[stderr truncated \d+ chars\]/);
+  });
+
+  it("mergeWorkerOverlays reports modify_delete conflict and collects all hunks for 3-worker add_add", async () => {
+    const cwd = makeTempDir("herdr-merge-md-");
+    const existingPath = path.join(cwd, "existing.cs");
+    fs.writeFileSync(existingPath, "class Existing { int v = 1; }\n", "utf8");
+
+    const ovMd = new CowOverlay("w-md", cwd);
+    const opsMd = ovMd.createToolOperations();
+    await opsMd.write.writeFile(existingPath, "class Existing { int v = 2; }\n");
+    // External deletion on disk while worker modified the file in overlay
+    fs.unlinkSync(existingPath);
+
+    const mdResult = await mergeWorkerOverlays([ovMd]);
+    assert.equal(mdResult.ok, false);
+    assert.equal(mdResult.mergedFiles.length, 0);
+    assert.equal(mdResult.conflicts.length, 1);
+    assert.equal(mdResult.conflicts[0].kind, "modify_delete");
+    assert.equal(fs.existsSync(existingPath), false, "deleted file must not be resurrected");
+
+    // 3-worker add_add conflict must collect all conflict hunks
+    const newPath = path.join(cwd, "shared-new.cs");
+    const ov1 = new CowOverlay("w1", cwd);
+    const ov2 = new CowOverlay("w2", cwd);
+    const ov3 = new CowOverlay("w3", cwd);
+    await ov1.createToolOperations().write.writeFile(newPath, "class A {}\n");
+    await ov2.createToolOperations().write.writeFile(newPath, "class B {}\n");
+    await ov3.createToolOperations().write.writeFile(newPath, "class C {}\n");
+
+    const addAddRes = await mergeWorkerOverlays([ov1, ov2, ov3]);
+    assert.equal(addAddRes.ok, false);
+    assert.equal(addAddRes.conflicts.length, 1);
+    assert.equal(addAddRes.conflicts[0].kind, "add_add");
+    assert.equal(addAddRes.conflicts[0].hunks.length, 2);
+    assert.match(addAddRes.conflicts[0].conflictPreview, /w1/);
+    assert.match(addAddRes.conflicts[0].conflictPreview, /w2/);
+    assert.match(addAddRes.conflicts[0].conflictPreview, /w3/);
+  });
+
+  it("guards fail-closed when harness.json is corrupted and block PowerShell writes in overlay mode", async () => {
+    const cwd = makeTempDir("herdr-guard-corrupt-");
+    const agentDir = makeTempDir("herdr-guard-corrupt-agent-");
+    const prevAgent = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    try {
+      fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, ".pi", "harness.json"), "{ invalid json", "utf8");
+
+      let handler: ((event: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<{ block?: boolean; reason?: string } | undefined>) | undefined;
+      registerOrchestratorGuards(
+        {
+          on: (ev: string, fn: typeof handler) => {
+            if (ev === "tool_call") handler = fn;
+          },
+          exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+        } as never,
+        null,
+      );
+
+      for (const toolName of ["write", "edit", "bash"]) {
+        const res = await handler!({ toolName, input: { path: "a.txt", command: "echo hi" } }, { cwd });
+        assert.equal(res?.block, true, `${toolName} should be blocked fail-closed`);
+      }
+      const readRes = await handler!({ toolName: "read", input: { path: ".pi/harness.json" } }, { cwd });
+      assert.equal(readRes, undefined, "read tool should remain allowed on corrupted config");
+
+      // PowerShell write cmdlets blocked in CoW overlay mode
+      const setContentVerdict = evaluateWorkerShellCommand("Set-Content -Path a.txt -Value 'hello'", {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+      });
+      assert.equal(setContentVerdict?.block, true);
+
+      const outFileVerdict = evaluateWorkerShellCommand("Get-Date | Out-File log.txt", {
+        roleId: "implementer",
+        writable: true,
+        isolation: "overlay",
+      });
+      assert.equal(outFileVerdict?.block, true);
+    } finally {
+      if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    }
+  });
+
+  it("abort drain marks in-flight overlay nodes that finish during drain as aborted (no stale completed)", async () => {
+    const controller = new AbortController();
+    let flushCalled = false;
+    const states: string[] = [];
+
+    const nodes = normalizeAndValidateDag([
+      {
+        id: "ov-inflight",
+        role: "implementer",
+        task: "slow edit",
+        writable: true,
+        usesOverlay: true,
+        meta: {},
+      },
+    ]);
+
+    const res = await executeDag({
+      nodes,
+      signal: controller.signal,
+      onStateChange: (snap) => {
+        const st = snap.find((s) => s.id === "ov-inflight")?.state;
+        if (st) states.push(st);
+      },
+      executeNode: async () => {
+        // Trigger abort while node is still running, then resolve as completed during drain
+        controller.abort();
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          status: "completed",
+          report: "finished late",
+          result: { ok: true },
+        };
+      },
+      flushOverlayWave: async () => {
+        flushCalled = true;
+        return { ok: true };
+      },
+    });
+
+    assert.equal(flushCalled, false);
+    assert.equal(res.status, "aborted");
+    assert.equal(res.outcomes.length, 1);
+    assert.equal(res.outcomes[0].status, "aborted");
+    assert.match(res.outcomes[0].error ?? "", /Aborted before overlay merge flush/);
+    assert.equal(states[states.length - 1], "aborted");
+  });
+
+  it("enforces symmetric mutex for [nonOverlayWriter, overlayWriter] without deadlock", async () => {
+    const timeline: string[] = [];
+    let activeWriters = 0;
+    let maxConcurrentWriters = 0;
+
+    const nodes = normalizeAndValidateDag([
+      {
+        id: "direct-writer",
+        role: "implementer",
+        task: "direct write",
+        writable: true,
+        usesOverlay: false,
+        meta: {},
+      },
+      {
+        id: "overlay-writer",
+        role: "implementer",
+        task: "overlay write",
+        writable: true,
+        usesOverlay: true,
+        meta: {},
+      },
+    ]);
+
+    const res = await executeDag({
+      nodes,
+      maxConcurrency: 4,
+      executeNode: async (node) => {
+        activeWriters += 1;
+        if (activeWriters > maxConcurrentWriters) maxConcurrentWriters = activeWriters;
+        timeline.push(`start:${node.id}`);
+        await new Promise((r) => setTimeout(r, 20));
+        timeline.push(`end:${node.id}`);
+        activeWriters -= 1;
+        return {
+          status: "completed",
+          report: `${node.id} done`,
+          result: {},
+        };
+      },
+      flushOverlayWave: async () => {
+        timeline.push("flush");
+        return { ok: true };
+      },
+    });
+
+    assert.equal(res.status, "completed");
+    assert.equal(maxConcurrentWriters, 1, "non-overlay and overlay writers must not overlap");
+    assert.deepEqual(timeline, [
+      "start:direct-writer",
+      "end:direct-writer",
+      "start:overlay-writer",
+      "end:overlay-writer",
+      "flush",
+    ]);
+  });
+
+  it("runs global batchVerify after trailing non-overlay writable node in A(overlay) -> B(none, writable)", async () => {
+    const cwd = makeTempDir("herdr-batch-verify-tail-");
+    const targetA = path.join(cwd, "a.txt");
+    fs.writeFileSync(targetA, "base\n", "utf8");
+
+    const events: string[] = [];
+    const config = {
+      version: 2,
+      tiers: {
+        fast: { provider: "mock", model: "m", thinking: "low" as const },
+      },
+      roles: {
+        implementer: {
+          tier: "fast",
+          terminal: "impl",
+          writable: true,
+          isolation: "overlay" as const,
+          maxRepairTurns: 1,
+        },
+      },
+      layout: {
+        taskDir: path.join(cwd, ".tasks"),
+      },
+      vcs: { mode: "none" as const },
+    };
+
+    const res = await executeV2Dispatch({
+      pi: {
+        exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+      } as never,
+      ctx: {
+        cwd,
+        model: { provider: "mock", id: "m" },
+      } as never,
+      config: config as never,
+      nodes: [
+        { id: "A", role: "implementer", task: "edit A", isolation: "overlay" },
+        { id: "B", role: "implementer", task: "direct B", isolation: "none", dependsOn: ["A"] },
+      ],
+      isSingleMode: false,
+      batchVerify: ["check-all"],
+      waitTimeoutSec: 30,
+      vcsExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+      verifyShellExec: async (cmd) => {
+        events.push(`verify:${cmd}`);
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+      inprocSessionFactory: async (params) => ({
+        runTurn: async () => {
+          events.push(`run:${params.workerId}`);
+          if (params.workerId === "A" && params.overlay) {
+            await params.overlay.writeFile(targetA, "updated-by-A\n");
+          }
+          return {
+            report: `${params.workerId} done`,
+            reportStatus: "done",
+            deliveredVia: "herdr_report",
+            turns: 1,
+          };
+        },
+        dispose: () => {},
+      }),
+    });
+
+    assert.equal(res.details.status, "completed");
+    assert.deepEqual(events, ["run:A", "run:B", "verify:check-all"]);
+    assert.equal(Array.isArray(res.details.verify), true);
+    assert.equal((res.details.verify as Array<{ passed: boolean }>)[0].passed, true);
+  });
+
+  it("isInsideWorkspace allows ..env.local and blocks dangling symlinks pointing outside workspace", () => {
+    const cwd = makeTempDir("herdr-ws-boundary-");
+    const outsideDir = makeTempDir("herdr-ws-outside-");
+
+    // Legitimate filename starting with `..` inside workspace
+    const dotDotFile = path.join(cwd, "..env.local");
+    assert.equal(isInsideWorkspace(cwd, dotDotFile), true);
+
+    // Classic traversal outside workspace must still be blocked
+    assert.equal(isInsideWorkspace(cwd, path.join(cwd, "..", "escape.txt")), false);
+
+    // Dangling symlink pointing to non-existent path outside workspace
+    const linkPath = path.join(cwd, "dangling-out");
+    const missingOutsideTarget = path.join(outsideDir, "nonexistent-dir");
+    let created = false;
+    try {
+      fs.symlinkSync(missingOutsideTarget, linkPath, process.platform === "win32" ? "junction" : "dir");
+      created = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EACCES") {
+        throw err;
+      }
+    }
+
+    if (created) {
+      assert.equal(isInsideWorkspace(cwd, path.join(linkPath, "secret.txt")), false);
     }
   });
 });

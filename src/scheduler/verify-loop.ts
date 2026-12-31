@@ -39,9 +39,29 @@ export interface VerifyLoopResult {
 const MAX_FAILURE_OUTPUT_CHARS = 6000;
 
 export function truncateVerifyOutput(stdout: string, stderr: string): string {
-  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+  const out = stdout.trim();
+  const err = stderr.trim();
+  const combined = [out, err].filter(Boolean).join("\n");
   if (!combined) return "(no output)";
   if (combined.length <= MAX_FAILURE_OUTPUT_CHARS) return combined;
+
+  if (err) {
+    const maxErrBudget = 4200;
+    const errPart =
+      err.length > maxErrBudget
+        ? `${err.slice(0, 1200)}\n\n... [stderr truncated ${err.length - 4000} chars] ...\n\n${err.slice(-2800)}`
+        : err;
+    const stdoutBudget = Math.max(0, MAX_FAILURE_OUTPUT_CHARS - errPart.length - 80);
+    if (out && stdoutBudget > 0) {
+      const outPart =
+        out.length > stdoutBudget
+          ? `... [stdout truncated ${out.length - stdoutBudget} chars] ...\n${out.slice(-stdoutBudget)}`
+          : out;
+      return `${outPart}\n\n[stderr]\n${errPart}`;
+    }
+    return `[stderr]\n${errPart}`;
+  }
+
   const head = combined.slice(0, 1500);
   const tail = combined.slice(-4200);
   return `${head}\n\n... [truncated ${combined.length - 5700} chars] ...\n\n${tail}`;
@@ -94,6 +114,7 @@ export async function runVerifyAndRepairLoop(
     let roundFailure: VerifyCommandFailure | null = null;
 
     for (const cmd of commands) {
+      if (options.signal?.aborted) throw new Error("aborted");
       options.onStatusUpdate?.(
         round === 0
           ? `Running verify: ${cmd}`

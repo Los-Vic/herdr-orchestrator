@@ -334,7 +334,18 @@ function getEnvTierSig(): string {
 
 export function writeRawHarnessFile(filePath: string, data: RawHarnessFile): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  const payload = `${JSON.stringify(data, null, 2)}\n`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, payload, "utf8");
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.writeFileSync(filePath, payload, "utf8");
+    }
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
   invalidateHarnessConfigCache();
 }
 

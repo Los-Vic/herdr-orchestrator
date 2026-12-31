@@ -65,7 +65,8 @@ export interface RunDagResult<TResult> {
   flushError?: string;
 }
 
-const TEMPLATE_REF_RE = /\{\{\s*([A-Za-z0-9_-]+)(?:\.report)?\s*\}\}/g;
+const TEMPLATE_REF_RE = /\{\{\s*([A-Za-z0-9_-]+)\.report\s*\}\}/g;
+const MAX_INJECTED_REPORT_CHARS = 12_000;
 const VALID_NODE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function normalizeAndValidateDag<TMeta>(
@@ -182,7 +183,13 @@ export function interpolateDagTask(
 ): string {
   return rawTask.replace(TEMPLATE_REF_RE, (full, refId: string) => {
     if (reportsById.has(refId)) {
-      return reportsById.get(refId) ?? "";
+      const report = reportsById.get(refId) ?? "";
+      if (report.length <= MAX_INJECTED_REPORT_CHARS) {
+        return report;
+      }
+      const head = report.slice(0, 4000);
+      const tail = report.slice(-7500);
+      return `${head}\n\n... [truncated ${report.length - 11500} chars] ...\n\n${tail}`;
     }
     return full;
   });
@@ -279,14 +286,42 @@ export async function executeDag<TMeta, TResult>(
   const hasPendingNodeWaitingOnlyOnFlush = (): boolean => {
     for (const n of nodes) {
       if (stateById.get(n.id) !== "pending") continue;
-      if (n.dependsOn.length === 0) continue;
       const allDepsDoneOrFlushWait = n.dependsOn.every((depId) => {
         const st = stateById.get(depId);
         return st === "completed" || st === "awaiting_flush";
       });
+      if (!allDepsDoneOrFlushWait) continue;
+
       const touchesUncommitted = n.dependsOn.some((depId) => uncommittedIds.has(depId));
-      if (allDepsDoneOrFlushWait && touchesUncommitted) {
+      if (touchesUncommitted) {
         return true;
+      }
+      // Non-overlay writable nodes are blocked whenever uncommittedWave.length > 0,
+      // even if they have no explicit dependency on the uncommitted overlay nodes.
+      if (n.writable && !n.usesOverlay) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const dependsTransitivelyOnUncommitted = (nodeId: string): boolean => {
+    const start = nodeById.get(nodeId);
+    if (!start || start.dependsOn.length === 0) return false;
+    const visited = new Set<string>();
+    const stack = [...start.dependsOn];
+    while (stack.length > 0) {
+      const depId = stack.pop()!;
+      if (visited.has(depId)) continue;
+      visited.add(depId);
+      if (uncommittedIds.has(depId)) return true;
+      if (stateById.get(depId) !== "completed") {
+        const depNode = nodeById.get(depId);
+        if (depNode) {
+          for (const ancestorId of depNode.dependsOn) {
+            if (!visited.has(ancestorId)) stack.push(ancestorId);
+          }
+        }
       }
     }
     return false;
@@ -295,29 +330,30 @@ export async function executeDag<TMeta, TResult>(
   const hasPendingIndependentOverlayWriter = (): boolean => {
     for (const n of nodes) {
       if (stateById.get(n.id) !== "pending" || !n.usesOverlay) continue;
-      // If an overlay writer does NOT depend on any uncommitted node, it belongs to the same concurrent wave
-      const dependsOnUncommitted = n.dependsOn.some((depId) => uncommittedIds.has(depId));
-      if (!dependsOnUncommitted) return true;
+      // If an overlay writer does NOT transitively depend on any uncommitted node, it belongs to the same concurrent wave
+      if (!dependsTransitivelyOnUncommitted(n.id)) return true;
     }
     return false;
   };
 
-  const maybeFlushWave = async (): Promise<void> => {
-    if (flushing || uncommittedWave.length === 0) return;
-    if (hasRunningOverlayWriter()) return;
+  const maybeFlushWave = async (force = false): Promise<boolean> => {
+    if (flushing || uncommittedWave.length === 0) return false;
+    if (hasRunningOverlayWriter()) return false;
 
-    const allOtherWorkSettled =
-      runningPromises.size === 0 &&
-      nodes.every((n) => {
-        const st = stateById.get(n.id);
-        return st !== "pending";
-      });
+    if (!force) {
+      const allOtherWorkSettled =
+        runningPromises.size === 0 &&
+        nodes.every((n) => {
+          const st = stateById.get(n.id);
+          return st !== "pending";
+        });
 
-    const shouldFlushNow =
-      allOtherWorkSettled ||
-      (hasPendingNodeWaitingOnlyOnFlush() && !hasPendingIndependentOverlayWriter());
+      const shouldFlushNow =
+        allOtherWorkSettled ||
+        (hasPendingNodeWaitingOnlyOnFlush() && !hasPendingIndependentOverlayWriter());
 
-    if (!shouldFlushNow) return;
+      if (!shouldFlushNow) return false;
+    }
 
     flushing = true;
     const waveToFlush = uncommittedWave.splice(0, uncommittedWave.length);
@@ -347,7 +383,7 @@ export async function executeDag<TMeta, TResult>(
           }
           propagateSkips();
           emitSnapshot();
-          return;
+          return true;
         }
       }
 
@@ -362,6 +398,7 @@ export async function executeDag<TMeta, TResult>(
         });
       }
       emitSnapshot();
+      return true;
     } finally {
       flushing = false;
     }
@@ -370,7 +407,8 @@ export async function executeDag<TMeta, TResult>(
   while (true) {
     if (options.signal?.aborted) {
       for (const n of nodes) {
-        if (stateById.get(n.id) === "pending") {
+        const st = stateById.get(n.id);
+        if (st === "pending") {
           stateById.set(n.id, "aborted");
           outcomesById.set(n.id, {
             id: n.id,
@@ -378,15 +416,38 @@ export async function executeDag<TMeta, TResult>(
             status: "aborted",
             error: "Aborted by caller",
           });
+        } else if (st === "awaiting_flush") {
+          stateById.set(n.id, "aborted");
+          outcomesById.set(n.id, {
+            id: n.id,
+            role: n.role,
+            status: "aborted",
+            error: "Aborted before overlay merge flush",
+          });
         }
       }
       if (runningPromises.size > 0) {
         await Promise.allSettled(runningPromises.values());
       }
+      for (const n of nodes) {
+        const st = stateById.get(n.id);
+        if (st === "pending" || st === "awaiting_flush") {
+          stateById.set(n.id, "aborted");
+          outcomesById.set(n.id, {
+            id: n.id,
+            role: n.role,
+            status: "aborted",
+            error: "Aborted before overlay merge flush",
+          });
+        }
+      }
+      emitSnapshot();
       break;
     }
 
-    propagateSkips();
+    if (propagateSkips()) {
+      emitSnapshot();
+    }
     await maybeFlushWave();
 
     // Launch all ready nodes up to `maxConcurrency`
@@ -403,6 +464,15 @@ export async function executeDag<TMeta, TResult>(
           (rid) => nodeById.get(rid)?.writable,
         );
         if (anyWriterActive || uncommittedWave.length > 0) continue;
+      }
+
+      // Symmetric mutex: overlay writer must wait if a non-overlay writable node is currently writing to disk
+      if (n.usesOverlay) {
+        const nonOverlayWriterActive = Array.from(runningPromises.keys()).some((rid) => {
+          const w = nodeById.get(rid);
+          return Boolean(w?.writable && !w.usesOverlay);
+        });
+        if (nonOverlayWriterActive) continue;
       }
 
       stateById.set(n.id, "running");
@@ -477,11 +547,28 @@ export async function executeDag<TMeta, TResult>(
 
     // Check if an uncommitted wave still needs final flush now that runningPromises is empty
     if (uncommittedWave.length > 0) {
-      await maybeFlushWave();
+      const didFlush = await maybeFlushWave(true);
       // Flushing may have unlocked downstream pending nodes!
-      const anyStillPending = nodes.some((n) => stateById.get(n.id) === "pending");
-      if (anyStillPending) {
+      if (didFlush && nodes.some((n) => stateById.get(n.id) === "pending")) {
         continue;
+      }
+    }
+
+    // Deadlock guard: prevent infinite microtask spin if pending nodes remain with nothing running or uncommitted
+    if (uncommittedWave.length === 0) {
+      const stuckPending = nodes.filter((n) => stateById.get(n.id) === "pending");
+      if (stuckPending.length > 0) {
+        for (const n of stuckPending) {
+          stateById.set(n.id, "failed");
+          outcomesById.set(n.id, {
+            id: n.id,
+            role: n.role,
+            status: "failed",
+            error:
+              "DAG scheduler deadlock guard: node remained pending with no active runners or uncommitted waves",
+          });
+        }
+        emitSnapshot();
       }
     }
 

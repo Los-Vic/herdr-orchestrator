@@ -406,6 +406,7 @@ export async function executeV2Dispatch(
   };
 
   let stickyChangelist: string | number | undefined = opts.changelist;
+  let batchVerifyExecuted = false;
   const committedModifiedFiles = new Set<string>();
   const committedAddedFiles = new Set<string>();
   const mergeConflicts: FileMergeConflict[] = [];
@@ -661,8 +662,18 @@ export async function executeV2Dispatch(
               if (c.trim()) verifyCmdSet.add(c.trim());
             }
           }
-          for (const c of opts.batchVerify ?? []) {
-            if (c.trim()) verifyCmdSet.add(c.trim());
+          // Only run global batchVerify on the final writable wave (no remaining pending/running/awaiting_flush writable nodes, overlay or non-overlay)
+          const waveIdSet = new Set(waveItems.map((w) => w.node.id));
+          const hasRemainingWritableNodes = dagNodes.some((n) => {
+            if (!n.writable || waveIdSet.has(n.id)) return false;
+            const st = latestSnapshot.find((s) => s.id === n.id)?.state ?? "pending";
+            return st === "pending" || st === "running" || st === "awaiting_flush";
+          });
+          if (!hasRemainingWritableNodes && opts.batchVerify && opts.batchVerify.length > 0) {
+            for (const c of opts.batchVerify) {
+              if (c.trim()) verifyCmdSet.add(c.trim());
+            }
+            batchVerifyExecuted = true;
           }
           const verifyCommands = Array.from(verifyCmdSet);
 
@@ -682,64 +693,74 @@ export async function executeV2Dispatch(
               disposeWaveWarmSessions();
             }
 
-            const verifyOutcome = await runVerifyAndRepairLoop({
-              commands: verifyCommands,
-              maxRepairTurns,
-              signal: sig,
-              onStatusUpdate: (msg) => emitProgressUpdate(msg),
-              execCommand: verifyExec,
-              runRepairAttempt: async (attempt, failure) => {
-                const touchedFiles = [
-                  ...committedModifiedFiles,
-                  ...committedAddedFiles,
-                ];
-                const repairPrompt = buildVerifyRepairPrompt(
-                  attempt,
-                  maxRepairTurns,
-                  failure,
-                  touchedFiles,
-                );
+            let sharedRepairOverlay: CowOverlay | undefined;
+            let sharedRepairSession: InprocSessionHandle | undefined;
+            let currentRepairAttempt = 1;
+            let verifyOutcome: VerifyLoopResult;
 
-                let repairOverlay: CowOverlay;
-                let repairSession: InprocSessionHandle;
-                let shouldDisposeRepair = false;
-
-                if (singleWarmItem?.result.warmSession && singleWarmItem.result.overlay) {
-                  repairOverlay = singleWarmItem.result.overlay;
-                  repairOverlay.clear();
-                  repairSession = singleWarmItem.result.warmSession;
-                } else {
-                  repairOverlay = new CowOverlay(`repair-${attempt}`, ctx.cwd);
-                  const repairInprocExtensions = resolveEffectiveInprocExtensions(
-                    config,
-                    firstWaveNode.meta.roleSpec,
-                    ctx.cwd,
+            try {
+              verifyOutcome = await runVerifyAndRepairLoop({
+                commands: verifyCommands,
+                maxRepairTurns,
+                signal: sig,
+                onStatusUpdate: (msg) => emitProgressUpdate(msg),
+                execCommand: verifyExec,
+                runRepairAttempt: async (attempt, failure) => {
+                  currentRepairAttempt = attempt;
+                  const touchedFiles = [
+                    ...committedModifiedFiles,
+                    ...committedAddedFiles,
+                  ];
+                  const repairPrompt = buildVerifyRepairPrompt(
+                    attempt,
+                    maxRepairTurns,
+                    failure,
+                    touchedFiles,
                   );
-                  repairSession = await sessionFactory({
-                    workerId: `repair-${attempt}`,
-                    roleId: firstWaveNode.role,
-                    roleSpec: firstWaveNode.meta.roleSpec,
-                    resolvedModel: firstWaveNode.meta.resolvedModel,
-                    cwd: ctx.cwd,
-                    isolation: "overlay",
-                    overlay: repairOverlay,
-                    promptAbs: firstWaveNode.meta.promptAbs,
-                    ...(repairInprocExtensions.length > 0
-                      ? { inprocExtensions: repairInprocExtensions }
-                      : {}),
-                    ctx,
-                    onWarning: (w) => runtimeWarnings.push(w),
-                    onProgress: (prog) => {
-                      emitProgressUpdate(
-                        `Auto-repair #${attempt}/${maxRepairTurns} (${prog.activity})`,
-                      );
-                    },
-                  });
-                  openSessions.add(repairSession);
-                  shouldDisposeRepair = true;
-                }
 
-                try {
+                  let repairOverlay: CowOverlay;
+                  let repairSession: InprocSessionHandle;
+
+                  if (singleWarmItem?.result.warmSession && singleWarmItem.result.overlay) {
+                    repairOverlay = singleWarmItem.result.overlay;
+                    repairOverlay.clear();
+                    repairSession = singleWarmItem.result.warmSession;
+                  } else if (sharedRepairSession && sharedRepairOverlay) {
+                    sharedRepairOverlay.clear();
+                    repairOverlay = sharedRepairOverlay;
+                    repairSession = sharedRepairSession;
+                  } else {
+                    sharedRepairOverlay = new CowOverlay("repair-wave", ctx.cwd);
+                    const repairInprocExtensions = resolveEffectiveInprocExtensions(
+                      config,
+                      firstWaveNode.meta.roleSpec,
+                      ctx.cwd,
+                    );
+                    sharedRepairSession = await sessionFactory({
+                      workerId: `repair-${attempt}`,
+                      roleId: firstWaveNode.role,
+                      roleSpec: firstWaveNode.meta.roleSpec,
+                      resolvedModel: firstWaveNode.meta.resolvedModel,
+                      cwd: ctx.cwd,
+                      isolation: "overlay",
+                      overlay: sharedRepairOverlay,
+                      promptAbs: firstWaveNode.meta.promptAbs,
+                      ...(repairInprocExtensions.length > 0
+                        ? { inprocExtensions: repairInprocExtensions }
+                        : {}),
+                      ctx,
+                      onWarning: (w) => runtimeWarnings.push(w),
+                      onProgress: (prog) => {
+                        emitProgressUpdate(
+                          `Auto-repair #${currentRepairAttempt}/${maxRepairTurns} (${prog.activity})`,
+                        );
+                      },
+                    });
+                    openSessions.add(sharedRepairSession);
+                    repairOverlay = sharedRepairOverlay;
+                    repairSession = sharedRepairSession;
+                  }
+
                   const turnOut = await repairSession.runTurn(repairPrompt, sig);
                   if (turnOut.reportStatus === "blocked" || repairOverlay.size === 0) {
                     return { repaired: false, summary: turnOut.report };
@@ -775,14 +796,16 @@ export async function executeV2Dispatch(
                   for (const f of repairCommit.addedFiles) committedAddedFiles.add(f);
                   waveWarnings.push(...repairCommit.warnings);
                   return { repaired: true, summary: turnOut.report };
-                } finally {
-                  if (shouldDisposeRepair) {
-                    openSessions.delete(repairSession);
-                    repairSession.dispose();
-                  }
-                }
-              },
-            });
+                },
+              });
+            } finally {
+              if (sharedRepairSession) {
+                openSessions.delete(sharedRepairSession);
+                sharedRepairSession.dispose();
+                sharedRepairSession = undefined;
+              }
+              sharedRepairOverlay = undefined;
+            }
 
             verifySummaries.push(verifyOutcome);
             if (!verifyOutcome.passed) {
@@ -863,6 +886,130 @@ export async function executeV2Dispatch(
       };
     });
 
+    let postBatchVerifyError: string | undefined;
+    const hasCompletedNonOverlayWriter = dagResult.outcomes.some((o, idx) => {
+      const node = dagNodes[idx];
+      return node.writable && !node.usesOverlay && o.status === "completed";
+    });
+    if (
+      !timeoutController.signal.aborted &&
+      dagResult.status !== "aborted" &&
+      dagResult.status !== "timeout" &&
+      !dagResult.flushError &&
+      opts.batchVerify &&
+      opts.batchVerify.length > 0 &&
+      !batchVerifyExecuted &&
+      (committedModifiedFiles.size > 0 ||
+        committedAddedFiles.size > 0 ||
+        hasCompletedNonOverlayWriter)
+    ) {
+      const finalVerifyCmds = Array.from(
+        new Set(opts.batchVerify.map((c) => c.trim()).filter(Boolean)),
+      );
+      if (finalVerifyCmds.length > 0) {
+        batchVerifyExecuted = true;
+        const repairAnchorNode =
+          dagNodes.find((n) => n.writable) ?? dagNodes[dagNodes.length - 1];
+        const maxRepairTurns =
+          opts.maxRepairTurns ?? repairAnchorNode.meta.roleSpec.maxRepairTurns ?? 2;
+        const finalVerifyOutcome = await runVerifyAndRepairLoop({
+          commands: finalVerifyCmds,
+          maxRepairTurns,
+          signal: timeoutController.signal,
+          onStatusUpdate: (msg) => emitProgressUpdate(msg),
+          execCommand: verifyExec,
+          runRepairAttempt: async (attempt, failure) => {
+            const repairOverlay = new CowOverlay(`repair-final-${attempt}`, ctx.cwd);
+            const repairInprocExtensions = resolveEffectiveInprocExtensions(
+              config,
+              repairAnchorNode.meta.roleSpec,
+              ctx.cwd,
+            );
+            const repairSession = await sessionFactory({
+              workerId: `repair-final-${attempt}`,
+              roleId: repairAnchorNode.role,
+              roleSpec: repairAnchorNode.meta.roleSpec,
+              resolvedModel: repairAnchorNode.meta.resolvedModel,
+              cwd: ctx.cwd,
+              isolation: "overlay",
+              overlay: repairOverlay,
+              promptAbs: repairAnchorNode.meta.promptAbs,
+              ...(repairInprocExtensions.length > 0
+                ? { inprocExtensions: repairInprocExtensions }
+                : {}),
+              ctx,
+              onWarning: (w) => runtimeWarnings.push(w),
+              onProgress: (prog) => {
+                emitProgressUpdate(
+                  `Auto-repair #${attempt}/${maxRepairTurns} (${prog.activity})`,
+                );
+              },
+            });
+            openSessions.add(repairSession);
+            try {
+              const touchedFiles = [
+                ...committedModifiedFiles,
+                ...committedAddedFiles,
+              ];
+              const repairPrompt = buildVerifyRepairPrompt(
+                attempt,
+                maxRepairTurns,
+                failure,
+                touchedFiles,
+              );
+              const turnOut = await repairSession.runTurn(
+                repairPrompt,
+                timeoutController.signal,
+              );
+              if (turnOut.reportStatus === "blocked" || repairOverlay.size === 0) {
+                return { repaired: false, summary: turnOut.report };
+              }
+              const repairMerge = await mergeWorkerOverlays([repairOverlay]);
+              if (!repairMerge.ok || repairMerge.mergedFiles.length === 0) {
+                return { repaired: false, summary: turnOut.report };
+              }
+              const repairCommit = await commitMergedFiles(
+                vcsExec,
+                repairMerge.mergedFiles,
+                config.vcs?.mode ?? "auto",
+                {
+                  cwd: ctx.cwd,
+                  title: `${opts.batchTitle || "verify"}-final-repair-${attempt}`,
+                  changelist: stickyChangelist,
+                  perforceConfig: config.vcs?.perforce,
+                  signal: timeoutController.signal,
+                },
+              );
+              if (!repairCommit.ok) {
+                return {
+                  repaired: false,
+                  summary: `${turnOut.report} (落盘失败: ${repairCommit.errorMessage})`,
+                };
+              }
+              if (repairCommit.changelist) {
+                stickyChangelist = repairCommit.changelist;
+              }
+              for (const f of repairCommit.modifiedFiles) committedModifiedFiles.add(f);
+              for (const f of repairCommit.addedFiles) committedAddedFiles.add(f);
+              runtimeWarnings.push(...repairCommit.warnings);
+              return { repaired: true, summary: turnOut.report };
+            } finally {
+              openSessions.delete(repairSession);
+              repairSession.dispose();
+            }
+          },
+        });
+        verifySummaries.push(finalVerifyOutcome);
+        if (!finalVerifyOutcome.passed) {
+          postBatchVerifyError =
+            `验证门禁未通过（已自动修复重试 ${finalVerifyOutcome.repairTurnsUsed} 轮）：` +
+            `命令 \`${finalVerifyOutcome.failedCommand}\` 失败 —\n${finalVerifyOutcome.failureOutput ?? ""}`;
+        }
+      }
+    }
+
+    const effectiveOverallStatus = postBatchVerifyError ? "failed" : dagResult.status;
+    const effectiveFlushError = dagResult.flushError ?? postBatchVerifyError;
     const allWarnings = [...runtimeWarnings, ...dagResult.warnings];
     const extraMeta: Record<string, unknown> = {
       ...(dagResult.changelist ? { changelist: dagResult.changelist } : {}),
@@ -872,7 +1019,7 @@ export async function executeV2Dispatch(
         : {}),
       ...(committedAddedFiles.size > 0 ? { addedFiles: Array.from(committedAddedFiles) } : {}),
       ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
-      ...(dagResult.flushError ? { flushError: dagResult.flushError } : {}),
+      ...(effectiveFlushError ? { flushError: effectiveFlushError } : {}),
       ...(mergeConflicts.length > 0 ? { conflicts: mergeConflicts } : {}),
       ...(verifySummaries.length > 0 ? { verify: verifySummaries } : {}),
     };
@@ -880,7 +1027,7 @@ export async function executeV2Dispatch(
     if (opts.isSingleMode && formattedWorkers.length === 1) {
       const single = {
         ...formattedWorkers[0],
-        ...(dagResult.status === "failed" ? { status: "failed" } : {}),
+        ...(effectiveOverallStatus === "failed" ? { status: "failed" } : {}),
         ...extraMeta,
       };
       return {
@@ -890,8 +1037,8 @@ export async function executeV2Dispatch(
     }
 
     const details: Record<string, unknown> = {
-      status: dagResult.status === "blocked" ? "completed" : dagResult.status,
-      ...(dagResult.status === "blocked" ? { hasBlockedNode: true } : {}),
+      status: effectiveOverallStatus === "blocked" ? "completed" : effectiveOverallStatus,
+      ...(effectiveOverallStatus === "blocked" ? { hasBlockedNode: true } : {}),
       workers: formattedWorkers,
       ...extraMeta,
     };

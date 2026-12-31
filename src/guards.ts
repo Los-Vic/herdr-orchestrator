@@ -34,7 +34,7 @@ const P4_PARENT_COLLISION_RE = new RegExp(
   "i",
 );
 const COW_SHELL_TOOL_WRITE_RE = new RegExp(
-  `${CMD_START}(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|chmod|attrib|tee)\\b|${CMD_START}(?:sed|perl)(?:\\.exe)?\\s+(?:[^;&|\\n]*\\s)?(?:--in-place\\b|-[a-zA-Z]*i)`,
+  `${CMD_START}(?:rm|del|erase|rmdir|mv|move|cp|copy|touch|truncate|chmod|attrib|tee|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Clear-Content|Rename-Item)\\b|${CMD_START}(?:sed|perl)(?:\\.exe)?\\s+(?:[^;&|\\n]*\\s)?(?:--in-place\\b|-[a-zA-Z]*i)|${CMD_START}find\\b[^;&|\\n]*\\s-delete\\b`,
   "i",
 );
 // Match `>` or `>>` file redirections while ignoring `2>&1`, `>&2`, `<<`, `<<<`, arithmetic, and `/dev/null` or `NUL`
@@ -259,14 +259,29 @@ export function stripShellDataPayloads(command: string): string {
   return out.join("");
 }
 
+function isRelInside(rel: string): boolean {
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith("../") &&
+      !path.isAbsolute(rel))
+  );
+}
+
 function isInsideDir(targetAbs: string, dirAbs: string): boolean {
   const rel = path.relative(dirAbs, targetAbs);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return isRelInside(rel);
 }
 
 function normalizeMatchPath(rawPath: string): string {
   const posix = rawPath.replace(/\\/g, "/");
   return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function isInsideDirNormalized(targetAbs: string, dirAbs: string): boolean {
+  const rel = path.relative(normalizeMatchPath(dirAbs), normalizeMatchPath(targetAbs));
+  return isRelInside(rel);
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -304,7 +319,7 @@ function isPathAllowedByPatterns(
   if (!patterns.length) return false;
   const resolvedCwd = path.resolve(cwd);
   const relRaw = path.relative(resolvedCwd, targetAbs);
-  const isInsideCwd = relRaw === "" || (!relRaw.startsWith("..") && !path.isAbsolute(relRaw));
+  const isInsideCwd = isRelInside(relRaw);
   const relNorm = isInsideCwd ? normalizeMatchPath(relRaw) : null;
   const absNorm = normalizeMatchPath(targetAbs);
 
@@ -323,7 +338,7 @@ function isPathAllowedByPatterns(
     }
 
     const patternAbs = path.resolve(resolvedCwd, pattern);
-    if (isInsideDir(targetAbs, patternAbs)) {
+    if (isInsideDirNormalized(targetAbs, patternAbs)) {
       return true;
     }
   }
@@ -681,7 +696,19 @@ export function registerOrchestratorGuards(
     let config: HarnessConfig;
     try {
       config = loadHarnessConfigCached(ctx.cwd);
-    } catch {
+    } catch (err) {
+      if (
+        event.toolName === "write" ||
+        event.toolName === "edit" ||
+        event.toolName === "bash" ||
+        event.toolName === "powershell"
+      ) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        return {
+          block: true,
+          reason: `harness.json 配置加载失败（${errMsg}）：已按 fail-closed 策略阻断写入与 Shell 工具，请先使用只读工具排查并手动修复配置文件。`,
+        };
+      }
       return;
     }
 

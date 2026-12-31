@@ -30,7 +30,7 @@ export interface ConflictHunk {
 export interface FileMergeConflict {
   absPath: string;
   relPath: string;
-  kind: "content" | "add_add";
+  kind: "content" | "add_add" | "modify_delete";
   workers: string[];
   hunks: ConflictHunk[];
   conflictPreview: string;
@@ -528,7 +528,7 @@ export async function mergeWorkerOverlays(
           `<<<<<<< workspace(external)\n${diskText}\n=======\n${firstText}\n>>>>>>> ${first.workerId}`;
       }
 
-      for (let idx = 1; idx < entries.length && allHunks.length === 0; idx++) {
+      for (let idx = 1; idx < entries.length; idx++) {
         const next = entries[idx];
         if (!accBuf.equals(next.currentBuffer)) {
           const oursText = decodeBufferToText(accBuf);
@@ -542,8 +542,11 @@ export async function mergeWorkerOverlays(
             oursLines: oursText.split("\n"),
             theirsLines: theirsText.split("\n"),
           });
-          conflictPreview =
+          const previewBlock =
             `<<<<<<< ${accLabel}\n${oursText}\n=======\n${theirsText}\n>>>>>>> ${next.workerId}`;
+          conflictPreview = conflictPreview
+            ? `${conflictPreview}\n\n${previewBlock}`
+            : previewBlock;
         }
         accLabel = `${accLabel}+${next.workerId}`;
       }
@@ -577,7 +580,32 @@ export async function mergeWorkerOverlays(
 
     // Case 2: Existing file modified by 1..N workers
     const baseText = decodeBufferToText(first.baseBuffer);
-    const formatting = diskBuffer ? detectBufferFormatting(diskBuffer) : first.formatting;
+    if (diskBuffer === null) {
+      const theirsText = decodeBufferToText(first.currentBuffer);
+      const baseLines = baseText.split("\n");
+      const theirsLines = theirsText.split("\n");
+      conflicts.push({
+        absPath,
+        relPath,
+        kind: "modify_delete",
+        workers,
+        hunks: [
+          {
+            baseStartLine: 1,
+            baseEndLine: Math.max(1, baseLines.length),
+            oursWorker: "workspace(deleted)",
+            theirsWorker: workers.join("+"),
+            baseLines,
+            oursLines: [],
+            theirsLines,
+          },
+        ],
+        conflictPreview:
+          `<<<<<<< workspace(deleted)\n=======\n${theirsText}\n>>>>>>> ${workers.join("+")}`,
+      });
+      continue;
+    }
+    const formatting = detectBufferFormatting(diskBuffer);
 
     // Single worker with zero external disk drift -> exact buffer fast path
     if (entries.length === 1 && diskSha256 === first.baseSha256) {

@@ -980,9 +980,9 @@ export default function herdrOrchestrator(
     name: "herdr_dispatch",
     label: "Herdr Dispatch",
     description:
-      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) in a Herdr split pane, handling layout placement, model tier/inheritance resolution, long-task file staging, and inline report collection automatically.",
+      "Launch or reuse a sub-agent role (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) via the dual-mode engine (defaults to fast in-process `inproc` sessions with CoW Overlay 3-way merge for `wait: true`, batch, DAG, or `verify` runs; supports Herdr `pty` split panes on demand), handling placement, model tier/inheritance resolution, long-task file staging, and inline report collection automatically.",
     promptSnippet:
-      "Dispatch or reuse a sub-agent role (built-in: scout, implementer, reviewer) in a Herdr split pane",
+      "Dispatch or reuse a sub-agent role via dual-mode engine (inproc + CoW Overlay by default, or Herdr pty split pane on demand)",
     promptGuidelines: [
       "Use herdr_dispatch to delegate tasks to sub-agent roles (built-in presets: scout, implementer, reviewer; customizable via /roles or harness.json) instead of manually constructing hc run or herdr-app split commands.",
       "When the user requests orchestration/delegation/dispatch (e.g. '编排', '派发', '分发', '并行实现', 'orchestrate', 'delegate', 'dispatch') or when the orchestrator delegation lock is active (e.g. on plan/deep tier), do not edit/write project files directly — delegate implementation via herdr_dispatch (implementer or DAG workers + verify).",

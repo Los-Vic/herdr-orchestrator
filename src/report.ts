@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -25,12 +26,17 @@ export interface WorkerReportRouteMeta {
 }
 
 export function safeReportStem(address: string): string {
-  return address.trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "worker";
+  const trimmed = address.trim();
+  if (!trimmed) return "worker";
+  if (/^[a-zA-Z0-9.-]+$/.test(trimmed)) return trimmed;
+  const base = trimmed.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "worker";
+  const hash = crypto.createHash("sha1").update(trimmed).digest("hex");
+  return `${base}_${hash}`;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   try {
     fs.renameSync(tmpPath, filePath);

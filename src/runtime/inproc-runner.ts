@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -172,6 +173,53 @@ export function normalizeInprocErrorKey(toolName: string, resultText: string): s
   return `${toolName}:${normalized || "unknown_error"}`;
 }
 
+let piResolverHookRegistered = false;
+let resolvingFallback = false;
+const INPROC_EXTENSION_CACHE_MAX = 128;
+const inprocExtensionModuleCache = new Map<
+  string,
+  { mtimeMs: number; mod: Record<string, unknown> }
+>();
+
+function ensurePiResolverHook(): void {
+  if (piResolverHookRegistered) return;
+  const moduleNs = nodeModule as unknown as {
+    registerHooks?: (hooks: {
+      resolve?: (
+        specifier: string,
+        context: { parentURL?: string } | undefined,
+        nextResolve: (specifier: string, context: unknown) => unknown,
+      ) => unknown;
+    }) => unknown;
+  };
+  if (typeof moduleNs.registerHooks === "function") {
+    piResolverHookRegistered = true;
+    moduleNs.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        try {
+          return nextResolve(specifier, context);
+        } catch (err) {
+          if (resolvingFallback || context?.parentURL === import.meta.url) {
+            throw err;
+          }
+          if (
+            specifier === "@earendil-works/pi-coding-agent" ||
+            specifier === "typebox"
+          ) {
+            resolvingFallback = true;
+            try {
+              return { url: import.meta.resolve(specifier), shortCircuit: true };
+            } finally {
+              resolvingFallback = false;
+            }
+          }
+          throw err;
+        }
+      },
+    });
+  }
+}
+
 export async function loadInprocExtensionFactories(
   extensionPaths: readonly string[] | undefined,
   workerCtx: InprocExtensionWorkerContext,
@@ -193,13 +241,32 @@ export async function loadInprocExtensionFactories(
       ? path.normalize(expanded)
       : path.resolve(workerCtx.cwd, expanded);
 
-    if (!fs.existsSync(absPath)) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(absPath);
+    } catch {
       warnings.push(`inprocExtension 文件不存在，已跳过: ${absPath}`);
       continue;
     }
 
+    ensurePiResolverHook();
     try {
-      const mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
+      const cacheKey = process.platform === "win32" ? absPath.toLowerCase() : absPath;
+      const cached = inprocExtensionModuleCache.get(cacheKey);
+      let mod: Record<string, unknown>;
+      if (cached && cached.mtimeMs === stat.mtimeMs) {
+        mod = cached.mod;
+      } else {
+        const importUrl = `${pathToFileURL(absPath).href}?mtime=${Math.trunc(stat.mtimeMs)}`;
+        mod = (await import(importUrl)) as Record<string, unknown>;
+        if (inprocExtensionModuleCache.size >= INPROC_EXTENSION_CACHE_MAX) {
+          const oldestKey = inprocExtensionModuleCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            inprocExtensionModuleCache.delete(oldestKey);
+          }
+        }
+        inprocExtensionModuleCache.set(cacheKey, { mtimeMs: stat.mtimeMs, mod });
+      }
       if (typeof mod.createInprocExtension === "function") {
         const factory = (
           mod.createInprocExtension as (ctx: InprocExtensionWorkerContext) => unknown
@@ -739,17 +806,37 @@ export const createNativePiInprocSession: InprocSessionFactory = async (
       }
       capturedReport = null;
 
+      let abortGraceTimer: ReturnType<typeof setTimeout> | undefined;
+      let rejectAbortGrace: ((err: Error) => void) | undefined;
+      const abortGracePromise = new Promise<never>((_, reject) => {
+        rejectAbortGrace = reject;
+      });
+      abortGracePromise.catch(() => {});
+
       const onAbort = () => {
-        void session.abort();
+        void Promise.resolve(session.abort()).catch(() => {});
+        if (!abortGraceTimer) {
+          abortGraceTimer = setTimeout(() => {
+            rejectAbortGrace?.(new Error("aborted"));
+          }, 500);
+          abortGraceTimer.unref?.();
+        }
       };
       if (signal?.aborted) {
         throw new Error("aborted");
       }
       signal?.addEventListener("abort", onAbort, { once: true });
 
+      const promptPromise = session.prompt(promptText);
+      promptPromise.catch(() => {});
+
       try {
-        await session.prompt(promptText);
+        await Promise.race([promptPromise, abortGracePromise]);
       } finally {
+        if (abortGraceTimer) {
+          clearTimeout(abortGraceTimer);
+          abortGraceTimer = undefined;
+        }
         signal?.removeEventListener("abort", onAbort);
       }
 
